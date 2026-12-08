@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nagwa Session Builder v2
 // @namespace    nagwa
-// @version      5.5
+// @version      5.6
 // @updateURL    https://drive.google.com/uc?export=download&id=1yU9BBQpgeRCjw8hbeK6h1Qk8GDLM73j_
 // @downloadURL  https://drive.google.com/uc?export=download&id=1yU9BBQpgeRCjw8hbeK6h1Qk8GDLM73j_
 // @description  Builds sessions in the Session Authoring Tool from the Google Sheet (+ new slides from a Google Slides deck; needs the Bridge userscript for that)
@@ -14,7 +14,7 @@
  * Paste in the console of https://content-tools.nagwa.com/session-authoring-tool/ or install as userscript.
  * Pure parsing helpers are at the top (testable in node); browser automation below.
  */
-const NSB_VERSION = '5.4'; // keep in step with @version above (the panel shows it)
+const NSB_VERSION = '5.6'; // keep in step with @version above (the panel shows it)
 var NS_PURE = (() => {
   const norm = s => String(s == null ? '' : s).toLowerCase().replace(/\s+/g, ' ').trim();
   const ID12 = /^\d{12}$/;
@@ -178,7 +178,8 @@ var NS_DECK = (() => {
   }
   const frame = e => {
     const x = path(e, 'spPr', 'xfrm', 'off') || path(e, 'xfrm', 'off') || { a: {} };
-    return { x: +x.a.x || 0, y: +x.a.y || 0 };
+    const z = path(e, 'spPr', 'xfrm', 'ext') || path(e, 'xfrm', 'ext') || { a: {} };
+    return { x: +x.a.x || 0, y: +x.a.y || 0, w: +z.a.cx || 0, h: +z.a.cy || 0 };
   };
 
   // ---------- one slide -> elements ----------
@@ -204,7 +205,12 @@ var NS_DECK = (() => {
           // the tag sits at the start of the first paragraph: remove it from there
           const first = ps.findIndex(p => p.text.trim()); const m = TAG.exec(ps[first].text);
           if (m) { let cut = m[0].length; for (const r of ps[first].runs) { if (cut <= 0) break; if (r.t.length <= cut) { cut -= r.t.length; r.t = ''; } else { r.t = r.t.slice(cut); cut = 0; } } ps[first].runs = ps[first].runs.filter(r => r.t !== ''); ps[first].text = ps[first].runs.map(r => r.t).join(''); }
-          out.push({ type: tag.words.includes('section') ? 'section' : tag.words.includes('equation') ? 'equation' : 'text', tagged: !!m, words: tag.words, lang: langOf(tag.words), paras: ps.filter(p => p.text.trim() !== '' || p.runs.length), ...f });
+          const kept = ps.filter(p => p.text.trim() !== '' || p.runs.length);
+          if (tag.words.includes('image')) { // {image}<link> note : an image placeholder (link -> Image link, the rest -> the note)
+            const all = kept.map(p => p.text).join(' '), lk = /https?:\/\/\S+/.exec(all), link = lk ? lk[0] : '';
+            out.push({ type: 'image', tagged: m ? true : false, words: tag.words, lang: langOf(tag.words), link, note: norm(all.replace(link, '')), ...f });
+          } else
+          out.push({ type: tag.words.includes('section') ? 'section' : tag.words.includes('equation') ? 'equation' : 'text', tagged: !!m, words: tag.words, lang: langOf(tag.words), paras: kept, ...f });
         } else if (e.n === 'graphicFrame') {
           const tbl = deep(e, 'tbl')[0]; if (!tbl) continue;
           const rows = kids(tbl, 'tr').map(tr => kids(tr, 'tc').map(tc => paras(kid(tc, 'txBody') || { c: [] }).map(p => p.text).join('\n').trim()));
@@ -284,6 +290,8 @@ var NS_DECK = (() => {
   function toBlocks(els) {
     const out = [];
     for (const e of els) {
+      const n0 = out.length;
+      try {
       if (e.type === 'text') {
         const items = []; let list = null;
         for (const p of e.paras) {
@@ -294,6 +302,7 @@ var NS_DECK = (() => {
       } else if (e.type === 'equation') out.push({ type: 'equation', tex: e.paras.map(p => p.text).join(' ').trim() });
       else if (e.type === 'table') out.push({ type: 'table', rows: e.rows });
       else if (e.type === 'image') out.push({ type: 'image', link: e.link, note: e.note });
+      } finally { for (let k = n0; k < out.length; k++) Object.assign(out[k], { x: e.x || 0, y: e.y || 0, w: e.w || 0, h: e.h || 0 }); }
     }
     return out;
   }
@@ -325,33 +334,124 @@ var NS_DECK = (() => {
         else out.push('\\begin{' + (it.num ? 'enumerate' : 'itemize') + '}\n' + it.items.map(h => '\\item' + (it.num ? ' ' : '[\\bullet] ') + htmlToTex(h)).join('\n') + '\n\\end{' + (it.num ? 'enumerate' : 'itemize') + '}');
       } else if (b.type === 'equation') out.push('\\[ ' + b.tex.replace(/^\$+|\$+$/g, '') + ' \\]');
       else if (b.type === 'table') out.push(tableTex(b.rows));
+      else if (b.type === 'image') out.push(imageTex());
     }
     return out.join('\n\n');
   }
+  // the tool's own TeX for an image placeholder
+  const imageTex = () => '\\begin{center}\n    \\fbox{\\parbox{0.400\\linewidth}{\\centering\\includegraphics[width=0.55\\linewidth]{nagwalogo.png}}}\n  \\end{center}';
   /** meta = session.meta (country, subject, language, grade, term, sessionNumber, sessionTitle) */
-  function slideTex(meta, sessionId, sectionTitle, blocks) {
+  function slideTex(meta, sessionId, sectionTitle, blocks, layout) {
     const ar = String(meta.language).toLowerCase() === 'ar', pad = x => String(x).padStart(2, '0');
-    return '\\documentclass[Session_Slide, nagwalang = ' + (ar ? 'ar' : 'en') + ', numerals = european, directions = ' + 'ltr' + ', nagwagrade = high]{nagwa}\n\n\\begin{document}\n' +
+    return '\\documentclass[Session_Slide, nagwalang = ' + (ar ? 'ar' : 'en') + ', numerals = european, directions = ltr, nagwagrade = high]{nagwa}\n\n\\begin{document}\n' +
       '    \\metasessionID{' + sessionId + '}\n    \\sessioncountry{' + meta.country + '}\n    \\subject{' + meta.subject + '}\n    \\languageofinstruction{' + (ar ? 'ar' : 'en') + '}\n' +
       '    \\grade{' + pad(meta.grade) + '}\n    \\term{' + meta.term + '}\n    \\sessiontitle{Session ' + meta.sessionNumber + ': ' + meta.sessionTitle + '}\n' +
-      '    \\slidestandalone{' + texEsc(sectionTitle) + '}{\n\n' + blocksToTex(blocks) + '\n\n    }\n\\end{document}\n';
+      '    \\slidestandalone{' + texEsc(sectionTitle) + '}{\n\n' + layoutTex(blocks, layout) + '\n\n    }\n\\end{document}\n';
   }
   const uid = () => (typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : 'w-' + Math.random().toString(16).slice(2) + Date.now().toString(16));
-  /** only text / equation blocks are supported for now; others are reported by the caller */
-  function slideCanvas(blocks) {
-    let y = 8; const widgets = [];
-    for (const b of blocks) {
-      if (b.type === 'table') { const n = tableCols(b.rows), h = 6 + 6 * b.rows.length; const html = '<table data-source-col-order="tex"><colgroup>' + Array(n).fill('<col style="width: ' + (100 / n).toFixed(4) + '%">').join('') + '</colgroup>' + b.rows.map(r => { const c = r.slice(); while (c.length < n) c.push(''); return '<tr>' + c.map(x => '<td style="vertical-align: middle" tabindex="-1" class="">' + cellHtml(x) + '</td>').join('') + '</tr>'; }).join('') + '</table>'; widgets.push({ id: uid(), type: 'table', position: { x: 8, y, width: 84, height: h }, angle: 0, zIndex: widgets.length + 1, locked: false, visible: true, style: {}, content: { kind: 'table', html } }); y += h + 2; continue; }
-      if (b.type !== 'text' && b.type !== 'equation') continue;
-      const html = b.type === 'equation' ? '$' + b.tex.replace(/^\$+|\$+$/g, '') + '$' : b.items.map(it => it.kind === 'p' ? it.html : (it.num ? '<ol>' : '<ul>') + it.items.map(h => '<li>' + h + '</li>').join('') + (it.num ? '</ol>' : '</ul>')).join('<p></p>');
-      const lines = Math.max(1, html.split(/<p><\/p>|<br>|<li>/).length);
-      widgets.push({ id: uid(), type: 'text', position: { x: 8, y, width: 84, height: 3.6 + 3.7 * lines }, angle: 0, zIndex: widgets.length + 1, locked: false, visible: true, style: {}, content: { kind: 'text', html: html + '<p></p>' } });
-      y += 3.6 + 3.7 * lines + 2;
-    }
-    return { version: 1, canvasAspect: '16:9', widgets, exportMode: 'flow', layoutKind: 'column' };
+  // ---------- layouts ----------
+  // layout = { rows: [ { cols: 1..4, cells: [blockIndex | null, ...cols] } ] } ; cells are in READING order (EN: left to right, AR: right to left)
+  const clone = o => JSON.parse(JSON.stringify(o));
+  const KINDS = { 1: 'one-column', 2: 'two-columns', 3: 'three-columns', 4: 'four-columns' };
+  const MINI = { 2: '0.4800', 3: '0.3067', 4: '0.2200' };
+  const isColumnLayout = l => !l || l.rows.every(r => r.cols === 1);
+  const singleColumn = n => ({ rows: Array.from({ length: n }, (_, i) => ({ cols: 1, cells: [i] })) });
+  const sameShape = (a, b) => a && b && a.rows.length === b.rows.length && a.rows.every((r, i) => r.cols === b.rows[i].cols);
+  /** a layout is valid when every block 0..n-1 is placed exactly once */
+  function validLayout(l, n) {
+    if (!l || !Array.isArray(l.rows)) return false;
+    const seen = new Set();
+    for (const r of l.rows) { if (!r || ![1, 2, 3, 4].includes(r.cols) || !Array.isArray(r.cells) || r.cells.length !== r.cols) return false; for (const c of r.cells) if (c != null) { if (!Number.isInteger(c) || c < 0 || c >= n || seen.has(c)) return false; seen.add(c); } }
+    return seen.size === n;
   }
-  const unsupported = blocks => blocks.filter(b => b.type === 'image').map(b => b.type);
-  return { xml, slideElements, deckFromFiles, sectionsFor, toBlocks, htmlToTex, blocksToTex, slideTex, slideCanvas, unsupported };
+  /** proposal from the positions of the elements on the slide: stacked = a new row, side by side = columns of one row */
+  function proposeLayout(blocks) {
+    const n = blocks.length; if (n <= 1) return singleColumn(n);
+    if (!blocks.some(b => (b.w || 0) > 0 && (b.h || 0) > 0)) return singleColumn(n);
+    const it = blocks.map((b, i) => ({ i, x: b.x || 0, y: b.y || 0, w: b.w || 0, h: b.h || 0 })).sort((a, b) => a.y - b.y || a.x - b.x);
+    const ov = (a0, a1, b0, b1) => Math.max(0, Math.min(a1, b1) - Math.max(a0, b0));
+    const rows = [];
+    for (const e of it) {
+      const r = rows.find(r => {
+        const v = ov(e.y, e.y + e.h, r.y0, r.y1), vmin = Math.min(e.h, r.hmin);
+        if (!(vmin > 0 && v / vmin > 0.5)) return false;
+        return r.items.every(c => { const h = ov(e.x, e.x + e.w, c.x, c.x + c.w), wmin = Math.min(e.w, c.w); return !(wmin > 0) || h / wmin < 0.3; });
+      });
+      if (r) { r.items.push(e); r.y0 = Math.min(r.y0, e.y); r.y1 = Math.max(r.y1, e.y + e.h); r.hmin = Math.min(r.hmin, e.h); }
+      else rows.push({ items: [e], y0: e.y, y1: e.y + e.h, hmin: e.h });
+    }
+    const out = [];
+    rows.sort((a, b) => a.y0 - b.y0).forEach(r => {
+      const cs = r.items.sort((a, b) => a.x - b.x).map(c => c.i);
+      for (let k = 0; k < cs.length; k += 4) { const ch = cs.slice(k, k + 4); out.push({ cols: ch.length, cells: ch }); }
+    });
+    return { rows: out };
+  }
+  /** a short name for a block, for the layout screen */
+  function blockLabel(b) {
+    const strip = h => String(h || '').replace(/<[^>]+>/g, ' ').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
+    if (b.type === 'table') return 'Table ' + b.rows.length + '×' + tableCols(b.rows);
+    if (b.type === 'equation') return 'Equation  ' + String(b.tex).slice(0, 24);
+    if (b.type === 'image') return 'Image  ' + (String(b.link || '').replace(/^https?:\/\//, '').slice(0, 24) || '(no link)');
+    const it = b.items[0]; const t = it ? strip(it.kind === 'p' ? it.html : it.items[0]) : '';
+    return (it && it.kind === 'list' ? '• ' : '') + (t.length > 34 ? t.slice(0, 33) + '…' : t || '(empty text)');
+  }
+  const CELL = { 2: { x: [6, 52], w: 42 }, 3: { x: [6, 36, 66], w: 28 }, 4: { x: [6, 28.5, 51, 73.5], w: 20.5 } };
+  const blockHeight = b => {
+    if (b.type === 'table') return 6 + 6 * b.rows.length;
+    if (b.type === 'image') return 14;
+    const html = b.type === 'equation' ? '$' + b.tex + '$' : b.items.map(it => it.kind === 'p' ? it.html : it.items.join('<li>')).join('<p></p>');
+    return 3.6 + 3.7 * Math.max(1, html.split(/<p><\/p>|<br>|<li>/).length);
+  };
+  const blockHtml = b => b.type === 'equation' ? '$' + b.tex.replace(/^\$+|\$+$/g, '') + '$' : b.items.map(it => it.kind === 'p' ? it.html : (it.num ? '<ol>' : '<ul>') + it.items.map(h => '<li>' + h + '</li>').join('') + (it.num ? '</ol>' : '</ul>')).join('<p></p>');
+  /** one block -> one widget of the tool (pos = {x,y,width}, lay = widget.layout or undefined) */
+  function widgetOf(b, pos, lay, z) {
+    const base = { id: uid(), angle: 0, zIndex: z, locked: false, visible: true, style: {} };
+    const h = blockHeight(b), position = { x: pos.x, y: pos.y, width: pos.width, height: h };
+    let w;
+    if (b.type === 'table') {
+      const n = tableCols(b.rows);
+      const html = '<table data-source-col-order="tex"><colgroup>' + Array(n).fill('<col style="width: ' + (100 / n).toFixed(4) + '%">').join('') + '</colgroup>' + b.rows.map(r => { const c = r.slice(); while (c.length < n) c.push(''); return '<tr>' + c.map(x => '<td style="vertical-align: middle" tabindex="-1" class="">' + cellHtml(x) + '</td>').join('') + '</tr>'; }).join('') + '</table>';
+      w = Object.assign({ type: 'table', position, content: { kind: 'table', html } }, base);
+    } else if (b.type === 'image') {
+      const id = 'imgq_' + uid(), link = b.link || '', note = b.note || '';
+      w = Object.assign({ type: 'image', position, content: { kind: 'image', src: '', alt: note, metadata: { widthValue: 40, widthUnit: '%', alignment: 'center', wrap: 'none', caption: '', altText: note, angle: 0, placement: 'h', lockAspect: true, sourceType: 'image_placeholder', sourceId: id, placeholderId: id, graphicNote: link, sourceLink: link, placeholderStatus: 'pending', assetResolved: false, userAltText: note } } }, base);
+    } else w = Object.assign({ type: 'text', position, content: { kind: 'text', html: blockHtml(b) + '<p></p>' } }, base);
+    if (lay) w.layout = lay;
+    return w;
+  }
+  /** layout (reading order) -> the canvas of the tool. ar: the first reading column goes to the RIGHT-most column of the editor */
+  function slideCanvas(blocks, layout, ar) {
+    if (isColumnLayout(layout)) {
+      const order = layout ? layout.rows.map(r => r.cells[0]).filter(c => c != null) : blocks.map((_, i) => i);
+      let y = 8; const widgets = [];
+      for (const i of order) { const b = blocks[i], w = widgetOf(b, { x: 8, y, width: 84 }, null, widgets.length + 1); widgets.push(w); y += w.position.height + 2; }
+      return { version: 1, canvasAspect: '16:9', widgets, exportMode: 'flow', layoutKind: 'column' };
+    }
+    let y = 8; const widgets = [], layoutSections = [];
+    for (const r of layout.rows) {
+      const sid = uid(); layoutSections.push({ id: sid, kind: KINDS[r.cols] }); let rowH = 0;
+      r.cells.forEach((bi, k) => {
+        if (bi == null) return;
+        const col = ar ? r.cols - 1 - k : k, b = blocks[bi]; let pos, lay;
+        if (r.cols === 1) { pos = { x: 8, y, width: 84 }; lay = { sectionId: sid }; }
+        else { const g = CELL[r.cols]; pos = { x: g.x[col], y, width: g.w }; lay = r.cols === 2 ? { sectionId: sid, column: col === 0 ? 'left' : 'right' } : { sectionId: sid, columnId: String(col), columnWidthPct: r.cols === 3 ? 30.6667 : 22 }; }
+        const w = widgetOf(b, pos, lay, widgets.length + 1); widgets.push(w); rowH = Math.max(rowH, w.position.height);
+      });
+      y += (rowH || 4) + 4;
+    }
+    return { version: 1, canvasAspect: '16:9', widgets, exportMode: 'flow', layoutKind: 'custom', layoutSections };
+  }
+  /** the LaTeX of the body; custom layouts: one block per row, minipages in reading order (the tool writes them that way for both languages) */
+  function layoutTex(blocks, layout) {
+    if (isColumnLayout(layout)) return blocksToTex(layout ? layout.rows.map(r => r.cells[0]).filter(c => c != null).map(i => blocks[i]) : blocks);
+    return layout.rows.map(r => {
+      if (r.cols === 1) return r.cells[0] == null ? '' : blocksToTex([blocks[r.cells[0]]]);
+      return '\\noindent\n' + r.cells.map(bi => '\\begin{minipage}[t]{' + MINI[r.cols] + '\\textwidth}\n  \\vspace{0pt}\n' + (bi == null ? '' : '  ' + blocksToTex([blocks[bi]]).replace(/\n/g, '\n  ') + '\n') + '\\end{minipage}').join('\n\\hfill\n');
+    }).join('\n\n\\vspace*{20pt}\n\n');
+  }
+  const unsupported = blocks => []; // every block type is built now (images as placeholders)
+  return { xml, slideElements, deckFromFiles, sectionsFor, toBlocks, htmlToTex, blocksToTex, slideTex, slideCanvas, layoutTex, unsupported, proposeLayout, validLayout, blockLabel, isColumnLayout, singleColumn, sameShape, clone };
 })();
 
 if (typeof document === 'undefined') { module.exports = Object.assign(NS_PURE, { DECK: NS_DECK }); }
@@ -953,8 +1053,8 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     if (plan.errors.length) { plan.errors.forEach(e => log('  ✗ deck: ' + e)); throw new Error('the Google Slides deck has ' + plan.errors.length + ' problem(s) - fix them first, nothing was touched'); }
     if (!plan.sections.length) throw new Error('the deck has no section slide for ' + lang + ' (a slide saying "Section 1", or a {section} slide)');
     log('deck: ' + plan.sections.length + ' section(s): ' + plan.sections.map(s => (s.title ? '"' + s.title + '"' : 'Section ' + s.idx) + ' (' + s.slides.length + ' slide' + (s.slides.length === 1 ? '' : 's') + ')').join(' · '));
-    const un = plan.sections.reduce((a, s) => a + s.slides.reduce((b, sl) => b + NS_DECK.unsupported(sl.blocks).length, 0), 0);
-    if (un) log('  ⚠ deck: ' + un + ' table/image image block(s) are left for you: the slide gets a marked placeholder with the Drive link - add the image by hand');
+    const imgs = plan.sections.reduce((a, s) => a + s.slides.reduce((b, sl) => b + sl.blocks.filter(x => x.type === 'image').length, 0), 0);
+    if (imgs) log('  deck: ' + imgs + ' image(s) will be created as Image Placeholder widgets (the Drive link goes into "Image link", the note into "Graphic Note") - add the real image from there');
     return plan;
   }
   const lsGet = (k, d) => { try { return JSON.parse(localStorage.getItem(k) || 'null') || d; } catch (e) { return d; } };
@@ -996,6 +1096,71 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     cfg.sections = cfg.sections.map(s => { const m = /^NEW#(\d+)$/.exec(s); return m ? saved.ids[+m[1] - 1] : s; });
     cfg.recap.forEach(r => { const m = /^NEW#(\d+)$/.exec(r.section); if (m) r.section = saved.ids[+m[1] - 1]; });
   }
+  /** the Layout step: all new slides on one screen, each as a grid (rows of 1-4 columns, one element per cell). Resolves { jobKey -> layout } */
+  async function layoutStep(jobs, lang, deckId) {
+    const AR = lang === 'AR', store = lsGet('nsb:layouts:' + deckId, {}), L = {}, P = {};
+    jobs.forEach(j => {
+      const n = j.sl.n, cnt = j.sl.blocks.length; let p = NS_DECK.proposeLayout(j.sl.blocks);
+      const prev = store[n - 1]; // the AR slide of a pair copies the layout of the EN slide just before it (same shape of rows / columns)
+      if (AR && prev && NS_DECK.validLayout(prev, cnt)) p = NS_DECK.clone(prev);
+      P[j.key] = p; L[j.key] = NS_DECK.validLayout(store[n], cnt) ? NS_DECK.clone(store[n]) : NS_DECK.clone(p);
+    });
+    if (jobs.every(j => NS_DECK.isColumnLayout(L[j.key]))) { log('layout: every new slide is a single column - nothing to choose'); return L; }
+    log('layout: choose how the elements of ' + jobs.length + ' new slide(s) are arranged (the screen is open on the page)');
+    return await new Promise((resolve, reject) => {
+      const host = document.createElement('div'); host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483646';
+      const sh = host.attachShadow({ mode: 'open' });
+      sh.innerHTML = `<style>
+*{box-sizing:border-box}.ov{position:absolute;inset:0;background:rgba(15,23,42,.55);display:grid;place-items:center;font:13px/1.45 system-ui,-apple-system,'Segoe UI',Tahoma,sans-serif;color:#1f2937}
+.dlg{width:min(1000px,94vw);max-height:92vh;display:flex;flex-direction:column;background:#fff;border-radius:16px;box-shadow:0 24px 70px rgba(15,23,42,.45);overflow:hidden}
+.hd{padding:14px 18px;background:linear-gradient(135deg,#4f46e5,#7c3aed 60%,#db2777);color:#fff}.hd b{font-size:15px}.hd div{font-size:12px;opacity:.9;margin-top:2px}
+.bd{padding:14px 18px;overflow:auto;display:flex;flex-direction:column;gap:14px;background:#f8fafc}
+.sl{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:10px 12px}.sl h4{margin:0 0 8px;font-size:12px;color:#475569;display:flex;gap:8px;align-items:center}.sl h4 i{font-style:normal;background:#eef2ff;color:#4338ca;border-radius:999px;padding:1px 8px;font-size:11px}
+.row{display:flex;gap:6px;align-items:stretch;margin-bottom:6px}.ctl{display:flex;flex-direction:column;gap:2px;width:66px;flex:none}
+.ctl button,.ctl select{font:11px system-ui;border:1px solid #cbd5e1;background:#fff;border-radius:6px;padding:1px 3px;cursor:pointer;height:20px}
+.cells{flex:1;display:flex;gap:6px;min-width:0}.cell{flex:1;min-width:0;min-height:44px;border:1.5px dashed #cbd5e1;border-radius:8px;padding:4px;display:flex;align-items:center;background:#f8fafc}
+.cell.over{border-color:#6366f1;background:#eef2ff}.cell.empty::before{content:'drop here';color:#94a3b8;font-size:11px;margin:auto}
+.chip{flex:1;min-width:0;cursor:grab;background:#fff;border:1px solid #c7d2fe;border-left:4px solid #6366f1;border-radius:7px;padding:5px 8px;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;unicode-bidi:plaintext;box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.chip.table{border-left-color:#0ea5e9}.chip.equation{border-left-color:#a855f7}.chip.image{border-left-color:#f59e0b}
+.add{font:12px system-ui;border:1px dashed #94a3b8;background:#fff;border-radius:8px;padding:3px 10px;cursor:pointer;color:#475569}
+.ft{display:flex;gap:8px;justify-content:flex-end;align-items:center;padding:12px 18px;border-top:1px solid #e2e8f0;background:#fff}.ft span{flex:1;color:#64748b;font-size:12px}
+.b{font:600 13px system-ui;border:0;border-radius:10px;padding:9px 16px;cursor:pointer}.b.p{background:#4f46e5;color:#fff}.b.s{background:#eef2ff;color:#4338ca}.b.c{background:#f1f5f9;color:#475569}
+</style><div class="ov"><div class="dlg"><div class="hd"><b>Slide layouts</b><div>Drag an element into a cell. Rows go top to bottom; a row can have 1 to 4 columns. ${AR ? 'Arabic slides: the first column is on the RIGHT.' : 'The first column is on the LEFT.'} The script proposed these from the positions on your slides.</div></div><div class="bd"></div><div class="ft"><span></span><button class="b c" id="cancel">Cancel run</button><button class="b s" id="acc">Accept all proposals</button><button class="b p" id="go">Build all</button></div></div></div>`;
+      const bd = sh.querySelector('.bd'); let drag = null;
+      const save = j => { store[j.sl.n] = NS_DECK.clone(L[j.key]); lsSet('nsb:layouts:' + deckId, store); };
+      const tidy = j => { L[j.key].rows = L[j.key].rows.filter(r => r.cells.some(c => c != null)); if (!L[j.key].rows.length) L[j.key] = NS_DECK.singleColumn(j.sl.blocks.length); };
+      const el = (tag, cls, txt) => { const e = document.createElement(tag); if (cls) e.className = cls; if (txt != null) e.textContent = txt; return e; };
+      const card = j => {
+        const c = el('div', 'sl'), lay = L[j.key], rerender = () => { const n = card(j); c.replaceWith(n); save(j); };
+        const h = el('h4'); h.append(el('span', null, 'Slide ' + j.sl.n + ' · ' + j.title), el('i', null, j.sl.blocks.length + ' element' + (j.sl.blocks.length === 1 ? '' : 's'))); c.append(h);
+        lay.rows.forEach((r, ri) => {
+          const row = el('div', 'row'), ctl = el('div', 'ctl'), cells = el('div', 'cells'); if (AR) cells.style.direction = 'rtl';
+          const sel = el('select'); [1, 2, 3, 4].forEach(k => { const o = el('option', null, k + (k === 1 ? ' col' : ' cols')); o.value = k; if (k === r.cols) o.selected = true; sel.append(o); });
+          sel.onchange = () => { const k = +sel.value; if (k < r.cols) { const extra = r.cells.slice(k).filter(x => x != null); r.cells = r.cells.slice(0, k); lay.rows.splice(ri + 1, 0, ...extra.map(x => ({ cols: 1, cells: [x] }))); } else while (r.cells.length < k) r.cells.push(null); r.cols = k; rerender(); };
+          const up = el('button', null, '↑'), dn = el('button', null, '↓'); up.disabled = ri === 0; dn.disabled = ri === lay.rows.length - 1;
+          up.onclick = () => { [lay.rows[ri - 1], lay.rows[ri]] = [lay.rows[ri], lay.rows[ri - 1]]; rerender(); }; dn.onclick = () => { [lay.rows[ri + 1], lay.rows[ri]] = [lay.rows[ri], lay.rows[ri + 1]]; rerender(); };
+          const mv = el('div'); mv.style.cssText = 'display:flex;gap:2px'; mv.append(up, dn); ctl.append(sel, mv);
+          r.cells.forEach((bi, ci) => {
+            const cell = el('div', 'cell' + (bi == null ? ' empty' : ''));
+            if (bi != null) { const b = j.sl.blocks[bi], chip = el('div', 'chip ' + b.type, NS_DECK.blockLabel(b)); chip.title = NS_DECK.blockLabel(b); chip.draggable = true; chip.ondragstart = e => { drag = { ri, ci }; e.dataTransfer.setData('text/plain', 'x'); e.dataTransfer.effectAllowed = 'move'; }; cell.append(chip); }
+            cell.ondragover = e => { if (drag) { e.preventDefault(); cell.classList.add('over'); } }; cell.ondragleave = () => cell.classList.remove('over');
+            cell.ondrop = e => { e.preventDefault(); if (!drag) return; const s = lay.rows[drag.ri], t = r; const tmp = s.cells[drag.ci]; s.cells[drag.ci] = t.cells[ci]; t.cells[ci] = tmp; drag = null; rerender(); };
+            cells.append(cell);
+          });
+          row.append(ctl, cells); c.append(row);
+        });
+        const add = el('button', 'add', '+ row'); add.onclick = () => { lay.rows.push({ cols: 1, cells: [null] }); rerender(); }; c.append(add);
+        return c;
+      };
+      jobs.forEach(j => bd.append(card(j)));
+      const done = (fn) => { host.remove(); fn(); };
+      sh.querySelector('#go').onclick = () => done(() => { jobs.forEach(j => { tidy(j); save(j); }); resolve(L); });
+      sh.querySelector('#acc').onclick = () => done(() => { jobs.forEach(j => { L[j.key] = NS_DECK.clone(P[j.key]); save(j); }); resolve(L); });
+      sh.querySelector('#cancel').onclick = () => done(() => { S.aborted = true; reject(new Error('STOPPED')); });
+      document.body.appendChild(host);
+    });
+  }
+
   /** builds every deck slide through the tool's own requests (compile, then save) and adds it to its section */
   async function addDeckSlides(cfg, plan, lang, opts) {
     const S0 = await getSessionJson(cfg.metasession), meta = S0.meta;
@@ -1007,16 +1172,14 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     const todo = jobs.filter(j => !(done[j.key] && have.has(done[j.key])));
     log('deck slides: ' + jobs.length + ' in total, ' + (jobs.length - todo.length) + ' already in the session, ' + todo.length + ' to create (about 50 s each)');
     if (!todo.length) return 0;
+    const lays = await layoutStep(todo, lang, deckIdOf(deckLink(opts)) || 'deck');
     let n = 0; ui.progress(0, todo.length, 'New slides');
     const base = { sessionId: cfg.metasession, sourceSessionId: cfg.metasession, assets: [], slideTitle: 'Instructional item', slideType: 'instructional', inRecapZone: false, editorKind: 'widget' };
-    const mk = (j, blocks, slideId, save) => { const b = Object.assign({}, base, { slideId: slideId || null, sourceSlideId: slideId || null, widgetCanvas: NS_DECK.slideCanvas(blocks), tex: NS_DECK.slideTex(meta, cfg.metasession, j.title, blocks), sectionId: j.sid }); if (save) b.addToSession = true; else b.previewOnly = false; return b; };
+    const mk = (j, blocks, slideId, save) => { const b = Object.assign({}, base, { slideId: slideId || null, sourceSlideId: slideId || null, widgetCanvas: NS_DECK.slideCanvas(blocks, lays[j.key], lang === 'AR'), tex: NS_DECK.slideTex(meta, cfg.metasession, j.title, blocks, lays[j.key]), sectionId: j.sid }); if (save) b.addToSession = true; else b.previewOnly = false; return b; };
     const hx = t => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, ' ');
-    // tables are built by request (table widget); images are NOT: a marked placeholder paragraph with the Drive link is left for the hand step
-    const prep = blocks => blocks.map(b => b.type === 'image'
-      ? { type: 'text', items: [{ kind: 'p', html: '<strong>⚠ [IMAGE - add it by hand from this link]</strong>' }, { kind: 'p', html: hx(b.link || '(no link in the Alt text)') + (b.note ? ' - ' + hx(b.note) : '') }] }
-      : b);
+    // tables and images (as Image Placeholder widgets: the link goes into "Image link") are built by request
     const one = async j => {
-      const blocks = prep(j.sl.blocks);
+      const blocks = j.sl.blocks;
       for (let attempt = 1; attempt <= 2; attempt++) {
         if (S.aborted) throw new Error('STOPPED');
         try {
