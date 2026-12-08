@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Nagwa Session Builder v2
 // @namespace    nagwa
-// @version      5.2
-// @updateURL    https://raw.githubusercontent.com/moazwahdan/nagwa-session-builder/main/nagwa-session-builder.user.js
-// @downloadURL  https://raw.githubusercontent.com/moazwahdan/nagwa-session-builder/main/nagwa-session-builder.user.js
+// @version      5.5
+// @updateURL    https://drive.google.com/uc?export=download&id=1yU9BBQpgeRCjw8hbeK6h1Qk8GDLM73j_
+// @downloadURL  https://drive.google.com/uc?export=download&id=1yU9BBQpgeRCjw8hbeK6h1Qk8GDLM73j_
 // @description  Builds sessions in the Session Authoring Tool from the Google Sheet (+ new slides from a Google Slides deck; needs the Bridge userscript for that)
 // @match        https://content-tools.nagwa.com/session-authoring-tool/*
 // @noframes
@@ -14,7 +14,7 @@
  * Paste in the console of https://content-tools.nagwa.com/session-authoring-tool/ or install as userscript.
  * Pure parsing helpers are at the top (testable in node); browser automation below.
  */
-const NSB_VERSION = '5.2'; // keep in step with @version above (the panel shows it)
+const NSB_VERSION = '5.4'; // keep in step with @version above (the panel shows it)
 var NS_PURE = (() => {
   const norm = s => String(s == null ? '' : s).toLowerCase().replace(/\s+/g, ' ').trim();
   const ID12 = /^\d{12}$/;
@@ -77,6 +77,9 @@ var NS_PURE = (() => {
       recap: []
     };
     if (!cfg.sections.length) for (let k = 1; k <= 6; k++) { const id = idsOf(get(L + ' Section ' + k + ' ID'))[0]; if (id) cfg.sections.push(id); }
+    // names for sections that do not exist yet (used only when the sheet has no section ids): "New En Section Names" (one per cell/line) or "En Section k Name"
+    cfg.secNames = get('New ' + L + ' Section Names').join('\n').split(/[\n;]+/).map(x => x.trim());
+    if (!cfg.secNames.some(Boolean)) { cfg.secNames = []; for (let k = 1; k <= 6; k++) cfg.secNames.push((get(L + ' Section ' + k + ' Name')[0] || '').trim()); }
     cfg.fromDeck = false;
     if (!cfg.sections.length && bo.placeholders) { cfg.sections = Array.from({ length: bo.placeholders }, (_, k) => 'NEW#' + (k + 1)); cfg.fromDeck = true; } // created later from the Google Slides deck
     const lines = get(lang === 'EN' ? 'English x>y' : 'Arabic x>y').join('\n').split(/\n/).filter(l => l.trim());
@@ -234,24 +237,47 @@ var NS_DECK = (() => {
   // ---------- grouping: a slide that holds a {section} text box starts a new section ----------
   /** -> { sections:[{title, slides:[{n, blocks}]}], errors:[], warnings:[] } for one language ('en'|'ar') */
   function sectionsFor(deck, lang) {
-    const sections = [], errors = [], warnings = []; let cur = null;
+    const sections = [], errors = [], warnings = []; let cur = null, tagCount = 0;
     for (const sl of deck.slides) {
       const secEls = sl.elements.filter(e => e.type === 'section');
+      const texts = sl.elements.filter(e => e.type === 'text' && e.paras.length);
+      // a slide that only says "Section N" = the slides after it go into the N-th section of the session (the sheet's list); it is shared by EN and AR
+      if (!secEls.length && texts.length === 1 && sl.elements.every(e => e === texts[0] || (e.type === 'text' && !e.paras.length))) {
+        const m = /^section\s*(\d+)$/i.exec(norm(texts[0].paras.map(p => p.text).join(' ')));
+        if (m) {
+          const n = +m[1]; if (!n) { errors.push('slide ' + sl.n + ': "Section 0" is not valid (start from Section 1)'); cur = null; continue; }
+          cur = sections.find(s => s.idx === n); if (!cur) { cur = { title: null, idx: n, slides: [], fromSlide: sl.n }; sections.push(cur); } continue;
+        }
+      }
       if (secEls.length) {
         const mine = secEls.find(e => e.lang === lang) || secEls.find(e => e.lang === 'both');
         if (!mine) { errors.push('slide ' + sl.n + ': {section} has no ' + lang.toUpperCase() + ' title (use {section en} / {section ar} or {section})'); cur = null; continue; }
         const title = norm(mine.paras.map(p => p.text).join(' '));
         if (!title) { errors.push('slide ' + sl.n + ': the section title is empty'); cur = null; continue; }
-        cur = { title, slides: [], fromSlide: sl.n }; sections.push(cur); continue;
+        cur = { title, idx: ++tagCount, slides: [], fromSlide: sl.n }; sections.push(cur); continue;
       }
-      const els = sl.elements.filter(e => e.lang === lang || e.lang === 'both');
-      sl.elements.filter(e => !e.tagged && e.type !== 'equation').forEach(e => warnings.push('slide ' + sl.n + ': ' + e.type + ' has no {en}/{ar}/{both} tag - treated as both'));
+      const content = sl.elements.filter(e => !(e.type === 'text' && !e.paras.length));
+      if (!content.length) continue;
+      if (!cur) { errors.push('slide ' + sl.n + ' comes before the first section slide ("Section 1" or {section})'); continue; }
+      // every content = 2 slides back to back inside a section: EN then AR. A {en} / {ar} tag anywhere on a slide makes the WHOLE slide EN / AR;
+      // a slide with no tag takes its language from that pair order (1st = EN, 2nd = AR, ...). {both} boxes stay in both languages.
+      cur.pos = (cur.pos || 0) + 1; const expected = cur.pos % 2 ? 'en' : 'ar';
+      const hasBoth = sl.elements.some(e => (e.words || []).includes('both'));
+      const langs = new Set(); sl.elements.forEach(e => { if (e.tagged && !(e.words || []).includes('both')) { if ((e.words || []).includes('en') || e.lang === 'en') langs.add('en'); if ((e.words || []).includes('ar') || e.lang === 'ar') langs.add('ar'); } });
+      const tagged = langs.size === 1 ? [...langs][0] : null;
+      if (!tagged && langs.size === 0 && !hasBoth) warnings.push('slide ' + sl.n + ': no {en}/{ar} tag - taken as ' + expected.toUpperCase() + ' (pair order inside the section)');
+      if (tagged && !hasBoth && tagged !== expected) warnings.push('slide ' + sl.n + ': tagged ' + tagged.toUpperCase() + ' but by pair order it should be ' + expected.toUpperCase() + ' (EN slide then AR slide)');
+      const slideLang = tagged || (langs.size === 0 && !hasBoth ? expected : null);
+      cur.cnt = cur.cnt || { en: 0, ar: 0 }; if (slideLang) cur.cnt[slideLang]++; else { cur.cnt.en++; cur.cnt.ar++; }
+      const eff = e => (e.words || []).includes('both') ? 'both' : (e.tagged && e.lang !== 'both') ? e.lang : (slideLang || e.lang);
+      const els = content.filter(e => { const l = eff(e); return l === lang || l === 'both'; });
       if (!els.length) continue; // nothing for this language on this slide
-      if (!cur) { errors.push('slide ' + sl.n + ' comes before the first {section} slide'); continue; }
       cur.slides.push({ n: sl.n, blocks: toBlocks(els) });
     }
-    sections.forEach(s => { if (!s.slides.length) warnings.push('section "' + s.title + '" has no ' + lang.toUpperCase() + ' slides'); });
-    return { sections, errors, warnings };
+    const named = sections.filter(s => s.title !== null).length; if (named && named !== sections.length) errors.push('the deck mixes {section} title slides with "Section N" slides - use one style');
+    sections.forEach(s => { if (s.cnt && s.cnt.en !== s.cnt.ar) warnings.push('section ' + (s.title ? '"' + s.title + '"' : s.idx) + ': ' + s.cnt.en + ' EN slide(s) but ' + s.cnt.ar + ' AR slide(s) - they should come in pairs'); });
+    sections.forEach(s => { if (!s.slides.length) warnings.push('section ' + (s.title ? '"' + s.title + '"' : s.idx) + ' has no ' + lang.toUpperCase() + ' slides'); });
+    return { sections, errors, warnings, count: Math.max(0, ...sections.map(s => s.idx)) };
   }
   const esc = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   function paraHtml(p) { return p.runs.map(r => { let h = esc(r.t).replace(/\n/g, '<br>'); if (r.b) h = '<strong>' + h + '</strong>'; if (r.i) h = '<em>' + h + '</em>'; return h; }).join(''); }
@@ -305,7 +331,7 @@ var NS_DECK = (() => {
   /** meta = session.meta (country, subject, language, grade, term, sessionNumber, sessionTitle) */
   function slideTex(meta, sessionId, sectionTitle, blocks) {
     const ar = String(meta.language).toLowerCase() === 'ar', pad = x => String(x).padStart(2, '0');
-    return '\\documentclass[Session_Slide, nagwalang = ' + (ar ? 'ar' : 'en') + ', numerals = european, directions = ' + (ar ? 'rtl' : 'ltr') + ', nagwagrade = high]{nagwa}\n\n\\begin{document}\n' +
+    return '\\documentclass[Session_Slide, nagwalang = ' + (ar ? 'ar' : 'en') + ', numerals = european, directions = ' + 'ltr' + ', nagwagrade = high]{nagwa}\n\n\\begin{document}\n' +
       '    \\metasessionID{' + sessionId + '}\n    \\sessioncountry{' + meta.country + '}\n    \\subject{' + meta.subject + '}\n    \\languageofinstruction{' + (ar ? 'ar' : 'en') + '}\n' +
       '    \\grade{' + pad(meta.grade) + '}\n    \\term{' + meta.term + '}\n    \\sessiontitle{Session ' + meta.sessionNumber + ': ' + meta.sessionTitle + '}\n' +
       '    \\slidestandalone{' + texEsc(sectionTitle) + '}{\n\n' + blocksToTex(blocks) + '\n\n    }\n\\end{document}\n';
@@ -925,8 +951,8 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     const plan = NS_DECK.sectionsFor(c.deck, lang.toLowerCase());
     plan.warnings.forEach(w => log('  ⚠ deck: ' + w));
     if (plan.errors.length) { plan.errors.forEach(e => log('  ✗ deck: ' + e)); throw new Error('the Google Slides deck has ' + plan.errors.length + ' problem(s) - fix them first, nothing was touched'); }
-    if (!plan.sections.length) throw new Error('the deck has no {section} slide for ' + lang);
-    log('deck: ' + plan.sections.length + ' new section(s): ' + plan.sections.map(s => '"' + s.title + '" (' + s.slides.length + ' slide' + (s.slides.length === 1 ? '' : 's') + ')').join(' · '));
+    if (!plan.sections.length) throw new Error('the deck has no section slide for ' + lang + ' (a slide saying "Section 1", or a {section} slide)');
+    log('deck: ' + plan.sections.length + ' section(s): ' + plan.sections.map(s => (s.title ? '"' + s.title + '"' : 'Section ' + s.idx) + ' (' + s.slides.length + ' slide' + (s.slides.length === 1 ? '' : 's') + ')').join(' · '));
     const un = plan.sections.reduce((a, s) => a + s.slides.reduce((b, sl) => b + NS_DECK.unsupported(sl.blocks).length, 0), 0);
     if (un) log('  ⚠ deck: ' + un + ' table/image image block(s) are left for you: the slide gets a marked placeholder with the Drive link - add the image by hand');
     return plan;
@@ -947,11 +973,11 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
   async function reportDeck(plan, cfg) {
     try { const p = await bridge('ping', {}, 2500); log('bridge: ✓ installed (v' + p.bridge + ') · QMS tab: ' + (p.qmsReady ? '✓ ready' : p.qms ? '⚠ open but not loaded yet' : '✗ not found (open https://qms.nagwa.com/sections)')); }
     catch (e) { log('  ✗ ' + e.message); }
-    if (cfg.fromDeck) log('new sections will be CREATED in QMS (the sheet has no "New ' + (cfg.lang === 'AR' ? 'Ar' : 'En') + ' Sections")'); else log('the sheet has ' + cfg.sections.length + ' new section id(s) - the deck slides go into the first ' + plan.sections.length);
+    if (cfg.fromDeck) log('the sheet has no section ids: ' + plan.count + ' section(s) will be CREATED in QMS: ' + (plan.titles || []).map((t, i) => (i + 1) + '=' + t).join(' · ')); else log('the sheet has ' + cfg.sections.length + ' section id(s) - deck slides go into: ' + plan.sections.map(x => 'Section ' + x.idx + ' → ' + cfg.sections[x.idx - 1]).join(' · '));
   }
   /** creates the missing new sections in QMS (through the open QMS tab) and swaps the NEW#k placeholders for the real ids */
   async function createDeckSections(cfg, plan, lang) {
-    const titles = plan.sections.map(s => s.title), key = 'nsb:newsec:' + cfg.metasession;
+    const titles = plan.titles, key = 'nsb:newsec:' + cfg.metasession;
     let saved = lsGet(key, null); if (!saved || JSON.stringify(saved.titles) !== JSON.stringify(titles)) saved = { titles, ids: [] };
     if (saved.ids.length < titles.length) {
       const p = await bridge('ping', {}, 2500); if (!p.qmsReady) throw new Error(p.qms ? 'the QMS tab is open but has not loaded yet - wait for its table, then run again' : 'open https://qms.nagwa.com/sections in another tab (signed in) and keep it open, then run again');
@@ -976,7 +1002,8 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     const key = 'nsb:newslides:' + cfg.metasession, done = lsGet(key, {});
     const have = new Set((S0.items || []).filter(i => i.kind === 'slide').map(i => i.slideId));
     const jobs = [];
-    plan.sections.forEach((sec, k) => { const sid = cfg.sections[k]; if (!sid) return; sec.slides.forEach(sl => jobs.push({ sid, title: sec.title, sl, key: sid + '|' + sl.n })); });
+    const titleOf = id => { const o = (S0.sections || []).find(x => String(x.sectionId) === String(id)); return (o && o.title) || ''; };
+    plan.sections.forEach(sec => { const sid = cfg.sections[sec.idx - 1]; if (!sid) return; const stitle = sec.title || titleOf(sid) || cfg.secNames[sec.idx - 1] || ('Section ' + sec.idx); sec.slides.forEach(sl => jobs.push({ sid, title: stitle, sl, key: sid + '|' + sl.n })); });
     const todo = jobs.filter(j => !(done[j.key] && have.has(done[j.key])));
     log('deck slides: ' + jobs.length + ' in total, ' + (jobs.length - todo.length) + ' already in the session, ' + todo.length + ' to create (about 50 s each)');
     if (!todo.length) return 0;
@@ -1020,8 +1047,11 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
   async function runLang(rows, lang, opts = {}) {
     const wantDeck = (opts.steps || STEPS.map(x => x[0])).includes('newslides') && !!deckLink(opts);
     const deckPlan = wantDeck ? await loadDeckPlan(deckLink(opts), lang) : null;
-    const cfg = buildConfig(rows, lang, deckPlan ? { placeholders: deckPlan.sections.length } : null);
-    if (deckPlan && !cfg.fromDeck && cfg.sections.length < deckPlan.sections.length) cfg.errors.push('the deck has ' + deckPlan.sections.length + ' section(s) but the sheet lists only ' + cfg.sections.length + ' new section id(s)');
+    const cfg = buildConfig(rows, lang, deckPlan ? { placeholders: deckPlan.count } : null);
+    if (deckPlan && cfg.fromDeck) { // no section ids in the sheet: the sections are created - names from the deck {section} titles, or from the sheet
+      deckPlan.titles = []; for (let k = 1; k <= deckPlan.count; k++) { const sec = deckPlan.sections.find(x => x.idx === k), t = (sec && sec.title) || cfg.secNames[k - 1]; if (!t) cfg.errors.push('section ' + k + ' does not exist yet and has no name - write its name in the sheet (row "New ' + (lang === 'AR' ? 'Ar' : 'En') + ' Section Names", one name per cell)'); deckPlan.titles.push(t); }
+    }
+    if (deckPlan && !cfg.fromDeck && cfg.sections.length < deckPlan.count) cfg.errors.push('the deck uses section ' + deckPlan.count + ' but the sheet lists only ' + cfg.sections.length + ' new section id(s)');
     log('=== ' + lang + ' · metasession ' + cfg.metasession + (opts.dry ? ' · DRY RUN (nothing is changed)' : '') + (opts.resume ? ' · continuing after refresh' : '') + ' ===');
     cfg.warnings.forEach(w => log('  ⚠ ' + w));
     if (cfg.errors.length) { cfg.errors.forEach(e => log('  ✗ ' + e)); throw new Error('the sheet has ' + cfg.errors.length + ' problem(s) - fix them first, nothing was touched'); }
