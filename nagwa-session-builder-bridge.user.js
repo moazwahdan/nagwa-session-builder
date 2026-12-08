@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Nagwa Session Builder - Bridge
 // @namespace    nagwa
-// @version      1.0
+// @version      1.1
 // @updateURL    https://raw.githubusercontent.com/moazwahdan/nagwa-session-builder/main/nagwa-session-builder-bridge.user.js
 // @downloadURL  https://raw.githubusercontent.com/moazwahdan/nagwa-session-builder/main/nagwa-session-builder-bridge.user.js
 // @description  Companion of "Nagwa Session Builder v2": reads Google Slides (PPTX export) and creates QMS sections from the open QMS tab
@@ -14,7 +14,11 @@
 // @grant        GM_addValueChangeListener
 // @grant        unsafeWindow
 // @connect      docs.google.com
+// @connect      google.com
+// @connect      *.google.com
+// @connect      googleusercontent.com
 // @connect      *.googleusercontent.com
+// @connect      *.usercontent.google.com
 // @connect      qms-api.nagwa.com
 // @require      https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js
 // @run-at       document-start
@@ -27,7 +31,7 @@
 (function () {
   'use strict';
   const W = unsafeWindow;
-  const gmReq = o => new Promise((res, rej) => GM_xmlhttpRequest(Object.assign({ onload: res, onerror: e => rej(new Error('network error ' + (o.url || ''))), ontimeout: () => rej(new Error('timeout ' + (o.url || ''))), timeout: 120000 }, o)));
+  const gmReq = o => new Promise((res, rej) => GM_xmlhttpRequest(Object.assign({ onload: res, onerror: e => rej(new Error('network error ' + (o.url || '') + (e && e.error ? ' (' + String(e.error).slice(0, 160) + ')' : '') + (e && e.finalUrl ? ' -> ' + String(e.finalUrl).replace(/[?].*/, '').slice(0, 120) : ''))), ontimeout: () => rej(new Error('timeout ' + (o.url || ''))), timeout: 120000 }, o)));
 
   // =================== QMS tab ===================
   if (location.hostname === 'qms.nagwa.com') {
