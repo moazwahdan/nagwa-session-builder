@@ -2,8 +2,8 @@
 // @name         Nagwa Session Builder v2
 // @namespace    nagwa
 // @version      5.6
-// @updateURL    https://drive.google.com/uc?export=download&id=1yU9BBQpgeRCjw8hbeK6h1Qk8GDLM73j_
-// @downloadURL  https://drive.google.com/uc?export=download&id=1yU9BBQpgeRCjw8hbeK6h1Qk8GDLM73j_
+// @updateURL    https://raw.githubusercontent.com/moazwahdan/nagwa-session-builder/main/nagwa-session-builder.user.js
+// @downloadURL  https://raw.githubusercontent.com/moazwahdan/nagwa-session-builder/main/nagwa-session-builder.user.js
 // @description  Builds sessions in the Session Authoring Tool from the Google Sheet (+ new slides from a Google Slides deck; needs the Bridge userscript for that)
 // @match        https://content-tools.nagwa.com/session-authoring-tool/*
 // @noframes
