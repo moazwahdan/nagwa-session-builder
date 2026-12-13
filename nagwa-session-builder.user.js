@@ -1,20 +1,178 @@
 // ==UserScript==
 // @name         Nagwa Session Builder v2
 // @namespace    nagwa
-// @version      5.6
+// @version      6.0
 // @updateURL    https://raw.githubusercontent.com/moazwahdan/nagwa-session-builder/main/nagwa-session-builder.user.js
 // @downloadURL  https://raw.githubusercontent.com/moazwahdan/nagwa-session-builder/main/nagwa-session-builder.user.js
-// @description  Builds sessions in the Session Authoring Tool from the Google Sheet (+ new slides from a Google Slides deck; needs the Bridge userscript for that)
+// @description  Builds sessions in the Session Authoring Tool from the Google Sheet (+ new slides from a Google Slides deck, + new sections in QMS). One script, updates itself.
 // @match        https://content-tools.nagwa.com/session-authoring-tool/*
+// @match        https://qms.nagwa.com/*
+// @match        https://docs.google.com/presentation/d/*
 // @noframes
-// @grant        none
-// @run-at       document-idle
+// @grant        GM_xmlhttpRequest
+// @grant        GM_setValue
+// @grant        GM_getValue
+// @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
+// @grant        unsafeWindow
+// @grant        GM_openInTab
+// @connect      docs.google.com
+// @connect      google.com
+// @connect      *.google.com
+// @connect      googleusercontent.com
+// @connect      *.googleusercontent.com
+// @connect      *.usercontent.google.com
+// @connect      qms-api.nagwa.com
+// @connect      raw.githubusercontent.com
+// @require      https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js
+// @run-at       document-start
 // ==/UserScript==
+let NSB_BR = null;
+
+/* Two jobs:
+ *  - in the Session Authoring Tool tab: answers the main script (window.postMessage): "ping", "pptx" (download + unzip a Google Slides deck with YOUR Google login),
+ *    "qms" (forward a job to the open QMS tab and wait for the answer).
+ *  - in the QMS tab: remembers the request headers the QMS site itself sends to its API (your login), and runs the jobs the tool tab sends (create a section).
+ * Nothing is sent anywhere except Google (the deck you point at) and qms-api.nagwa.com.  */
+(function () {
+  'use strict';
+  const W = unsafeWindow;
+  const gmReq = o => new Promise((res, rej) => GM_xmlhttpRequest(Object.assign({ onload: res, onerror: e => rej(new Error('network error ' + (o.url || '') + (e && e.error ? ' (' + String(e.error).slice(0, 160) + ')' : '') + (e && e.finalUrl ? ' -> ' + String(e.finalUrl).replace(/[?].*/, '').slice(0, 120) : ''))), ontimeout: () => rej(new Error('timeout ' + (o.url || ''))), timeout: 120000 }, o)));
+
+  // =================== Google Slides tab (opened by the tool tab, same-origin download with your own login) ===================
+  if (location.hostname === 'docs.google.com') {
+    const m = /[#&]nsb=([\w.-]+)/.exec(location.hash); if (!m) return;
+    const job = m[1], idm = /\/presentation\/d\/([\w-]+)/.exec(location.pathname); if (!idm) return;
+    (async () => {
+      let out;
+      try {
+        const r = await fetch('/presentation/d/' + idm[1] + '/export/pptx', { credentials: 'include' });
+        const buf = await r.arrayBuffer(), h = new Uint8Array(buf).slice(0, 2);
+        if (r.status !== 200 || h[0] !== 0x50 || h[1] !== 0x4b) throw new Error('could not download the deck (HTTP ' + r.status + ') - are you signed in to Google in this browser with access to it?');
+        const zip = await JSZip.loadAsync(buf), data = {};
+        for (const name of Object.keys(zip.files)) if (name === 'ppt/presentation.xml' || name === 'ppt/_rels/presentation.xml.rels' || /^ppt\/slides\/slide\d+\.xml$/.test(name)) data[name] = await zip.files[name].async('string');
+        out = { id: job, ok: true, data };
+      } catch (e) { out = { id: job, ok: false, error: 'download tab: ' + e.message }; }
+      GM_setValue('nsb:pptxres', out);
+      setTimeout(() => window.close(), 300);
+    })();
+    return;
+  }
+
+  // =================== QMS tab ===================
+  if (location.hostname === 'qms.nagwa.com') {
+    let hdrs = null; // headers of the last request the site sent to its API
+    const keep = h => { const o = {}; Object.keys(h).forEach(k => { if (!/^(content-length|host|origin|referer|user-agent|accept-encoding|connection|cookie)$/i.test(k)) o[k] = h[k]; }); return o; };
+    try {
+      const X = W.XMLHttpRequest.prototype, open = X.open, set = X.setRequestHeader, send = X.send;
+      X.open = function (m, u) { this.__nsb = { u: String(u), h: {} }; return open.apply(this, arguments); };
+      X.setRequestHeader = function (k, v) { if (this.__nsb) this.__nsb.h[k] = v; return set.apply(this, arguments); };
+      X.send = function () { if (this.__nsb && /qms-api\.nagwa\.com/.test(this.__nsb.u) && Object.keys(this.__nsb.h).length) hdrs = keep(this.__nsb.h); return send.apply(this, arguments); };
+      const f = W.fetch;
+      W.fetch = function (i, o) { try { const u = String((i && i.url) || i); if (/qms-api\.nagwa\.com/.test(u)) { const h = {}; const src = (o && o.headers) || (i && i.headers); if (src) { if (typeof src.forEach === 'function' && !Array.isArray(src)) src.forEach((v, k) => { h[k] = v; }); else Object.assign(h, src); } if (Object.keys(h).length) hdrs = keep(h); } } catch (e) {} return f.apply(this, arguments); };
+    } catch (e) {}
+    const api = async (method, path, body) => {
+      if (!hdrs) throw new Error('the QMS tab has not made an API call yet - open https://qms.nagwa.com/sections and wait for the table to load');
+      const r = await gmReq({ method, url: 'https://qms-api.nagwa.com/v1' + path, headers: Object.assign({ 'Content-Type': 'application/json', Accept: 'application/json' }, hdrs), data: body ? JSON.stringify(body) : undefined });
+      let j = null; try { j = JSON.parse(r.responseText); } catch (e) {}
+      if (r.status < 200 || r.status >= 300) throw new Error('QMS ' + r.status + ' ' + String(r.responseText || '').slice(0, 200));
+      return j;
+    };
+    const pick = (j, ...keys) => { const flat = [j, j && j.data, j && j.section, j && j.data && j.data.section].filter(Boolean); for (const o of flat) for (const k of keys) if (o[k] != null) return o[k]; return null; };
+    const run = async job => {
+      if (job.type === 'getSection') {
+        const j = await api('GET', '/sections/' + encodeURIComponent(job.sectionId));
+        return { subjectId: pick(j, 'subject_id', 'subjectId'), termCode: pick(j, 'term_code', 'termCode'), lang: pick(j, 'section_language_iso_code', 'language_iso_code'), title: pick(j, 'section_title', 'title', 'name') };
+      }
+      if (job.type === 'createSection') {
+        const p = job.payload, j = await api('POST', '/sections', { subject_id: p.subjectId, term_code: p.termCode, section_title: p.title, section_is_original: !!p.isOriginal, section_original_section_id: p.originalId || null, section_language_iso_code: p.lang });
+        const id = pick(j, 'section_id', 'sectionId', 'id'); if (!id) throw new Error('QMS answered but no section_id was found in: ' + JSON.stringify(j).slice(0, 200));
+        return { sectionId: String(id) };
+      }
+      throw new Error('unknown job ' + job.type);
+    };
+    const beat = () => GM_setValue('nsb:qms-alive', { t: Date.now(), hasHeaders: !!hdrs });
+    setInterval(beat, 2500); beat();
+    GM_addValueChangeListener('nsb:job', async (n, o, job) => {
+      if (!job || !job.id) return;
+      let out; try { out = { id: job.id, ok: true, data: await run(job) }; } catch (e) { out = { id: job.id, ok: false, error: e.message }; }
+      GM_setValue('nsb:res', out);
+    });
+    return;
+  }
+
+  // =================== Session Authoring Tool tab ===================
+  const files = ['ppt/presentation.xml', 'ppt/_rels/presentation.xml.rels'];
+  async function unzipBuf(buf) {
+    const zip = await JSZip.loadAsync(buf), out = {};
+    for (const name of Object.keys(zip.files)) if (files.includes(name) || /^ppt\/slides\/slide\d+\.xml$/.test(name)) out[name] = await zip.files[name].async('string');
+    return out;
+  }
+  function pptxViaTab(docId) {
+    return new Promise((res, rej) => {
+      const job = 'p' + Date.now() + Math.random().toString(16).slice(2, 8);
+      let tab = null;
+      const to = setTimeout(() => { off(); try { tab && tab.close(); } catch (e) {} rej(new Error('the Google Slides tab did not answer in 25s')); }, 25000);
+      const lid = GM_addValueChangeListener('nsb:pptxres', (n, o, v) => { if (!v || v.id !== job) return; clearTimeout(to); off(); v.ok ? res(v.data) : rej(new Error(v.error)); });
+      const off = () => { try { GM_removeValueChangeListener(lid); } catch (e) {} };
+      try { tab = GM_openInTab('https://docs.google.com/presentation/d/' + encodeURIComponent(docId) + '/edit#nsb=' + job, { active: false, insert: true, setParent: true }); } catch (e) { clearTimeout(to); off(); rej(e); }
+    });
+  }
+  async function pptx(docId) {
+    try { return await pptxViaTab(docId); } catch (e1) {
+      try { return await pptxXhr(docId); } catch (e2) { throw new Error(e1.message + ' | ' + e2.message); }
+    }
+  }
+  async function pptxXhr(docId) {
+    const url = 'https://docs.google.com/presentation/d/' + encodeURIComponent(docId) + '/export/pptx';
+    const variants = { 'fetch+buf': { fetch: true, responseType: 'arraybuffer' }, 'fetch+blob': { fetch: true, responseType: 'blob' }, 'xhr+buf': { responseType: 'arraybuffer' }, 'xhr+blob': { responseType: 'blob' } };
+    const errs = [];
+    const one = (name, o) => Promise.race([
+      gmReq(Object.assign({ method: 'GET', url, timeout: 15000 }, o)).then(async r => {
+        const buf = r.response instanceof Blob ? await r.response.arrayBuffer() : r.response;
+        const h = new Uint8Array(buf || new ArrayBuffer(0)).slice(0, 2);
+        if (r.status !== 200 || h[0] !== 0x50 || h[1] !== 0x4b) throw new Error('HTTP ' + r.status);
+        return buf;
+      }),
+      new Promise((_, rj) => setTimeout(() => rj(new Error('no answer in 12s')), 12000))
+    ]).catch(e => { errs.push(name + ': ' + e.message); throw e; });
+    let buf;
+    try { buf = await Promise.any(Object.keys(variants).map(k => one(k, variants[k]))); } catch (e) { throw new Error('XHR variants failed [' + errs.join('; ') + ']'); }
+    const zip = await JSZip.loadAsync(buf), out = {};
+    for (const name of Object.keys(zip.files)) if (files.includes(name) || /^ppt\/slides\/slide\d+\.xml$/.test(name)) out[name] = await zip.files[name].async('string');
+    return out;
+  }
+  let pend = {};
+  GM_addValueChangeListener('nsb:res', (n, o, v) => { if (v && pend[v.id]) { pend[v.id](v); delete pend[v.id]; } });
+  function qms(job, ms) {
+    return new Promise((res, rej) => {
+      const alive = GM_getValue('nsb:qms-alive', null);
+      if (!alive || Date.now() - alive.t > 9000) return rej(new Error('no QMS tab found - open https://qms.nagwa.com/sections in another tab (signed in) and keep it open'));
+      if (!alive.hasHeaders) return rej(new Error('the QMS tab is open but has not loaded data yet - wait for its table to load, then run again'));
+      const id = 'j' + Date.now() + Math.random().toString(16).slice(2), to = setTimeout(() => { delete pend[id]; rej(new Error('the QMS tab did not answer in ' + Math.round(ms / 1000) + 's')); }, ms);
+      pend[id] = v => { clearTimeout(to); v.ok ? res(v.data) : rej(new Error(v.error)); };
+      GM_setValue('nsb:job', Object.assign({ id }, job));
+    });
+  }
+  NSB_BR = async (op, m) => {
+    if (op === 'ping') { const a = GM_getValue('nsb:qms-alive', null); return { bridge: 'built-in', qms: !!(a && Date.now() - a.t < 9000), qmsReady: !!(a && Date.now() - a.t < 9000 && a.hasHeaders) }; }
+    if (op === 'unzip') return await unzipBuf(m.buf);
+    if (op === 'pptx') return await pptx(m.docId);
+    if (op === 'qms') return await qms(m.job, m.ms || 60000);
+    throw new Error('unknown op ' + op);
+  };
+})();
+
+// =================== Session Authoring Tool: the builder ===================
+if (location.hostname === 'content-tools.nagwa.com') {
+  const W = unsafeWindow;
+  const startMain = () => {
+
 /* Nagwa Session Builder v2  (Session Authoring Tool)
  * Paste in the console of https://content-tools.nagwa.com/session-authoring-tool/ or install as userscript.
  * Pure parsing helpers are at the top (testable in node); browser automation below.
  */
-const NSB_VERSION = '5.6'; // keep in step with @version above (the panel shows it)
+const NSB_VERSION = '6.0'; // keep in step with @version above (the panel shows it)
 var NS_PURE = (() => {
   const norm = s => String(s == null ? '' : s).toLowerCase().replace(/\s+/g, ' ').trim();
   const ID12 = /^\d{12}$/;
@@ -76,12 +234,25 @@ var NS_PURE = (() => {
       examDuration: ((get('Exam Duration')[0] || '').match(/\d+/) || [''])[0],
       recap: []
     };
+    // session kind (see the question-authoring skill): regular = Regular Session; revision = Regular Revision; final = Final Revision; solving = Solving Questions on Regular/Final Revision
+    cfg.deck = ((get('Google Slides')[0] || get('Slides Link')[0] || get('Deck')[0] || '').match(/https?:\/\/\S+|[\w-]{25,}/) || [''])[0];
+    cfg.kind = /^\s*solving/.test(cfg.type) ? 'solving' : /final revision/.test(cfg.type) ? 'final' : /revision/.test(cfg.type) ? 'revision' : /regular|session/.test(cfg.type) ? 'regular' : null;
+    cfg.kindGuessed = false;
+    if (!cfg.kind && !cfg.type) { // no Session Type: understand it from the data in the sheet
+      const hasOld = idsOf(get(lang + ' Old Sections ID')).length || idsOf(get('Old ' + lang + ' Metasession')).length, hasNew = idsOf(get('New ' + L + ' Sections')).length || get('New ' + L + ' Section Names').some(Boolean) || !!(get(L + ' Section 1 ID')[0]) || !!cfg.deck, hasExam = idsOf(get(L + ' Exam Section')).length || idsOf(get(L + ' Temp Section')).length;
+      cfg.kind = hasOld ? 'final' : (hasExam && !hasNew) ? 'solving' : hasExam ? 'revision' : 'regular'; cfg.kindGuessed = true; cfg.type = cfg.kind;
+      cfg.warnings.push('no Session Type in the sheet - understood as: ' + ({ final: 'Final Revision', solving: 'Solving Questions', revision: 'Regular Revision', regular: 'Regular Session' })[cfg.kind]);
+    }
     if (!cfg.sections.length) for (let k = 1; k <= 6; k++) { const id = idsOf(get(L + ' Section ' + k + ' ID'))[0]; if (id) cfg.sections.push(id); }
-    // names for sections that do not exist yet (used only when the sheet has no section ids): "New En Section Names" (one per cell/line) or "En Section k Name"
-    cfg.secNames = get('New ' + L + ' Section Names').join('\n').split(/[\n;]+/).map(x => x.trim());
-    if (!cfg.secNames.some(Boolean)) { cfg.secNames = []; for (let k = 1; k <= 6; k++) cfg.secNames.push((get(L + ' Section ' + k + ' Name')[0] || '').trim()); }
-    cfg.fromDeck = false;
-    if (!cfg.sections.length && bo.placeholders) { cfg.sections = Array.from({ length: bo.placeholders }, (_, k) => 'NEW#' + (k + 1)); cfg.fromDeck = true; } // created later from the Google Slides deck
+    // names of sections to CREATE in QMS: "New En Section Names" (one per line, same order as the sections) or "En Section k Name"
+    cfg.secNames = get('New ' + L + ' Section Names').join('\n').split(/[\n;]+/).map(x => x.trim()).filter(Boolean);
+    if (!cfg.secNames.length) { for (let k = 1; k <= 6; k++) cfg.secNames.push((get(L + ' Section ' + k + ' Name')[0] || '').trim()); while (cfg.secNames.length && !cfg.secNames[cfg.secNames.length - 1]) cfg.secNames.pop(); }
+    cfg.created = idsOf(get('New ' + L + ' Section ids').concat(get('Created ' + L + ' Section IDs')));   // filled by YOU after a run (the tool prints the ids); never typed by hand
+    // per position k: an id typed in "New .. Sections" = existing section; no id = created in QMS from the name (or the deck {section} title)
+    const idCell = cfg.sections.slice(), N = Math.max(idCell.length, cfg.secNames.length, bo.placeholders || 0);
+    cfg.sections = []; cfg.newIdx = []; cfg.pairs = [];
+    for (let k = 0; k < N; k++) { const id = idCell[k], name = cfg.secNames[k]; if (id) { cfg.sections.push(id); if (name) cfg.pairs.push({ k, id, name }); } else { cfg.sections.push('NEW#' + (k + 1)); cfg.newIdx.push(k); } }
+    cfg.fromDeck = cfg.newIdx.length > 0;
     const lines = get(lang === 'EN' ? 'English x>y' : 'Arabic x>y').join('\n').split(/\n/).filter(l => l.trim());
     for (const line of lines) {
       const s = parseSpecLine(line);
@@ -96,17 +267,30 @@ var NS_PURE = (() => {
     cfg.questions = parseQuestions(qv.some(v => /[\n\t,;]/.test(v)) ? qv.join('\n') : (qv.length > 1 ? qv.join('\t') : (qv[0] || '')));
     // validation
     if (!ID12.test(cfg.metasession || '')) cfg.errors.push('missing / invalid ' + lang + ' Metasession ID');
-    if (!/final revision/.test(cfg.type)) cfg.errors.push('Session Type "' + cfg.type + '" - only Final Revision is implemented');
-    if (!cfg.sections.length) cfg.errors.push('no new sections');
-    if (!cfg.temp) cfg.errors.push('no ' + L + ' Exam Section id');
-    if (!cfg.recap.length && !bo.placeholders) cfg.errors.push('no mapping lines for ' + lang);
+    if (!cfg.kind) cfg.errors.push('Session Type "' + cfg.type + '" is not known - use one of: Regular Session, Regular Revision, Final Revision, Solving Questions on Regular Revision, Solving Questions on Final Revision');
+    if (cfg.kind === 'solving') { cfg.recap = []; cfg.oldMeta = []; cfg.oldCount = 0; if (cfg.sections.length && !cfg.sections.some(x => !/^NEW#/.test(x)) && !cfg.newIdx.length) cfg.sections = []; }  // Solving Questions on Final / Regular Revision: new sections (revision) + old sections (temp) + exam section + CSV; no slides are moved from old sessions
+    else if (!cfg.sections.length) cfg.errors.push('no new sections');
+    // roles allowed by session type: Regular = example / interactive_example + practice homework; revisions = example / interactive_example + exam homework; solving = interactive_example + exam only
+    { const okRoles = cfg.kind === 'regular' ? ['example', 'interactive_example', 'practice'] : cfg.kind === 'solving' ? ['interactive_example', 'exam'] : ['example', 'interactive_example', 'exam'];
+      const bad = cfg.questions.rows.filter(r => cfg.kind && !okRoles.includes(r.role)); if (bad.length) cfg.warnings.push(bad.length + ' question row(s) have a role that a "' + cfg.type + '" session does not use (' + [...new Set(bad.map(r => r.role))].join(', ') + '); allowed: ' + okRoles.join(', ')); }
+    if (cfg.created.length && !cfg.newIdx.length) cfg.errors.push('the "New ' + L + ' Section ids {created by script}" row has ids but there is no section to create (no names without ids) - clear that row');
+    if (cfg.created.length && cfg.created.some(c => idCell.includes(c))) cfg.errors.push('an id is in both "New ' + L + ' Sections" and "New ' + L + ' Section ids {created by script}" - the Created row is only for ids the tool printed');
+    if (!cfg.temp && cfg.kind !== 'regular') cfg.errors.push('no ' + L + ' Exam Section id');
+    if (cfg.kind === 'final' && !cfg.recap.length && !bo.placeholders) cfg.errors.push('no mapping lines for ' + lang);
+    { // old sections: a repeated id is added once; an id that is also a new / exam section is not added as a Temp section
+      const seen = new Set(), keep = [], rep = [], inNew = [], used = new Set([...cfg.sections, cfg.temp].filter(Boolean));
+      cfg.oldSections.forEach(id => { if (used.has(id)) inNew.push(id); else if (seen.has(id)) rep.push(id); else { seen.add(id); keep.push(id); } });
+      if (rep.length) cfg.warnings.push('"' + lang + ' Old Sections ID": repeated id(s) used once: ' + [...new Set(rep)].join(', '));
+      if (inNew.length) cfg.warnings.push('"' + lang + ' Old Sections ID": id(s) that are also a new / exam section were left out of the Temp sections: ' + [...new Set(inNew)].join(', '));
+      cfg.oldSections = keep;
+    }
     const all = [...cfg.sections, cfg.temp, ...cfg.oldSections].filter(Boolean);
     const dup = all.filter((v, i) => all.indexOf(v) !== i);
     if (dup.length) cfg.errors.push('duplicate section ids: ' + [...new Set(dup)].join(', '));
     if (cfg.oldCount && cfg.oldCount !== cfg.oldMeta.length) cfg.warnings.push('"Old Sessions #" has ' + cfg.oldCount + ' numbers but ' + cfg.oldMeta.length + ' old ' + lang + ' metasessions');
     const sameOld = cfg.recap.map(m => m.old).filter((v, i, a) => a.indexOf(v) !== i);
     if (sameOld.length) cfg.warnings.push('same old session used by more than one line: ' + [...new Set(sameOld)].join(', '));
-    const unused = cfg.oldMeta.filter(o => !cfg.recap.some(m => m.old === o));
+    const unused = cfg.kind === 'solving' ? [] : cfg.oldMeta.filter(o => !cfg.recap.some(m => m.old === o));
     if (unused.length) cfg.warnings.push('old metasession(s) never used by a mapping line: ' + unused.join(', '));
     return cfg;
   }
@@ -128,7 +312,19 @@ var NS_PURE = (() => {
     return out;
   }
   const fmtSpec = m => 'I' + (m.Istar ? '{*}' : '{' + m.I.join(',') + '}') + (m.Rstar || m.R.length ? ' R' + (m.Rstar ? '{*}' : '{' + m.R.join(',') + '}') : '');
-  return { norm, idsOf, parseTSV, rowsFromGviz, parseSpecLine, buildConfig, fmtSpec, parseQuestions };
+  /** a sheet laid out sideways (row 1 = field names, one session per row) -> the vertical [label, value] rows buildConfig reads. null when the sheet is the vertical layout. rowNo = sheet row of the session (default: the first row with data) */
+  const H_LABELS = ['session name', 'session type', 'en metasession id', 'ar metasession id', 'new en sections', 'new ar sections', 'en exam section', 'ar exam section', 'old en metasession', 'old ar metasession', 'en old sections', 'ar old sections', 'english', 'arabic', 'final csv', 'google slides'];
+  function horizontalToVertical(rows, rowNo) {
+    const h = rows[0] || [];
+    if (h.filter(c => { const n = norm(String(c || '')); return n && H_LABELS.some(x => n.startsWith(x)); }).length < 4) return null;
+    const filled = r => (r || []).some((c, i) => h[i] && String(c || '').trim());
+    let idx = rowNo >= 2 ? rowNo - 1 : rows.findIndex((r, i) => i > 0 && filled(r));
+    if (idx < 1 || !rows[idx] || !filled(rows[idx])) return { error: 'the sideways sheet has no session in row ' + (idx + 1) + ' (sessions start at row 2)' };
+    const r = rows[idx], out = [];
+    h.forEach((c, i) => { if (String(c || '').trim()) out.push([String(c), String(r[i] == null ? '' : r[i])]); });
+    return { rows: out, rowNo: idx + 1, name: String((r[h.findIndex(c => norm(String(c || '')).startsWith('session name'))] || '')).trim() };
+  }
+  return { norm, idsOf, parseTSV, rowsFromGviz, parseSpecLine, buildConfig, fmtSpec, parseQuestions, horizontalToVertical };
 })();
 
 /* NS_DECK - Google Slides (PPTX export) -> sections / slides for the Session Authoring Tool. Pure functions (testable in node). */
@@ -458,7 +654,7 @@ if (typeof document === 'undefined') { module.exports = Object.assign(NS_PURE, {
 else (function () {
   if (window.top !== window.self) return; // never build the panel inside the tool's preview iframes
   if (window.__nsPanel) { try { window.__nsStop && window.__nsStop(); } catch (e) {} window.__nsPanel.remove(); }
-  const { parseTSV, rowsFromGviz, buildConfig, fmtSpec, parseQuestions } = NS_PURE;
+  const { parseTSV, rowsFromGviz, buildConfig, fmtSpec, parseQuestions, horizontalToVertical } = NS_PURE;
   const S = { aborted: false, last: Date.now(), what: '' };
   const sleep = ms => new Promise((res, rej) => { const t0 = Date.now(); (function tick() { if (S.aborted) return rej(new Error('STOPPED')); const left = ms - (Date.now() - t0); if (left <= 0) return res(); setTimeout(tick, Math.min(left, 250)); })(); });
   const $ = (s, r = document) => r.querySelector(s);
@@ -556,10 +752,9 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
   <div class="body">
     <div class="sec"><div class="lbl">Data source</div>
       <div class="seg"><button class="sg on" id="m_link">Sheet link</button><button class="sg" id="m_paste">Paste data</button></div>
-      <div id="p_link"><div class="row"><input id="url" placeholder="Paste the Google Sheet tab link"><button class="b ghost" id="load">Load</button></div></div>
+      <div id="p_link"><div class="row"><input id="url" placeholder="Paste the Google Sheet tab link"><input id="rowno" type="number" min="2" placeholder="row" title="Sideways sheet: the row of the session (2 = the first one). Leave empty for the first." style="width:58px;flex:none"><button class="b ghost" id="load">Load</button></div></div>
       <div id="p_paste" style="display:none"><div class="qcol"><div class="qh"><span>Paste the values from the sheet</span><span><a id="ptpl">template</a> · <a id="pclr">clear</a></span></div><textarea id="paste" spellcheck="false" placeholder="Session Name&#9;Revision on ...&#10;Session Type&#9;Final Revision&#10;..."></textarea></div>
         <div class="hint" id="phint">Nothing pasted yet.</div></div></div>
-    <div class="sec"><div class="lbl">New slides (Google Slides)</div><div class="row"><input id="deck" placeholder="Link of the Google Slides deck (optional)"></div><div class="hint">Needs the Bridge userscript. Each {section} slide starts a new section; the QMS tab must be open.</div></div>
     <div class="sec"><div class="qh"><span class="lbl">Steps to run</span><span class="hint"><a id="sall">all</a> · <a id="snone">none</a></span></div>
       <div class="chks" id="chks"></div><div class="need" id="need"></div></div>
     <div class="sec"><div class="lbl">Run</div><div class="grid">
@@ -580,7 +775,7 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
   const STEPS = [
     ['sections', 'Sections', 'Add the new / exam / old sections and set their types', ['The new, Exam and Old section ids are filled in the sheet and exist in QMS', 'If anything is added the page reloads once and the run continues by itself']],
     ['slides', 'Slides', 'Move the slides from the old sessions', ['The Sections step is done (all sections are in the session with the right types)', 'The old metasessions are exported (they open in "Insert old Session")', 'The x&gt;y mapping lines are filled (the Dry run checks them)']],
-    ['newslides', 'New slides', 'Create the deck sections in QMS and add the deck slides', ['The Google Slides link is filled and the deck follows the {section} / {en} / {ar} convention', 'The Bridge userscript is installed and https://qms.nagwa.com/sections is open in another tab (signed in)', 'The Sections step is done; the page reloads once after the slides are added']],
+    ['newslides', 'New slides', 'Create the deck sections in QMS and add the deck slides', ['The sheet has a "Google Slides Link" row (no link = no new slides) and the deck follows the {section} / {en} / {ar} convention', 'The Bridge userscript is installed and https://qms.nagwa.com/sections is open in another tab (signed in)', 'The Sections step is done; the page reloads once after the slides are added']],
     ['refresh', 'Refresh', 'Refresh the new sections from QMS', ['The new sections and the Exam section are in the session', 'Needed when questions changed in QMS (a refresh that would lower a question count is cancelled)']],
     ['exam', 'Exam', 'Create the exam in the Exam section', ['The Exam (Temp) section is in the session', 'The session name is in the sheet (it becomes the exam title)']],
     ['import', 'Import', 'Import Ordered List from the CSV', ['Final CSV is filled: question id, role, section (12 digits)', 'Every section used in the CSV is in the session and Refresh is done', 'If the CSV has exam rows, the Exam section is in the session']],
@@ -620,6 +815,9 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     if (/^chosen|^ready|^plan:/.test(t)) return 'm'; return /^\s/.test(m) ? '' : 'h'; };
   const log = m => { S.last = Date.now(); logLines.push(m); const d = document.createElement('div'); d.dir = 'auto'; d.className = classify(m); d.textContent = m;
     logEl.appendChild(d); while (logEl.childNodes.length > 500) logEl.removeChild(logEl.firstChild); logEl.scrollTop = logEl.scrollHeight; };
+  const logCopy = (label, text) => { const b = document.createElement('button'); b.textContent = label; b.style.cssText = 'margin:4px 0;padding:4px 10px;border-radius:8px;border:0;background:#4f46e5;color:#fff;cursor:pointer;font:12px sans-serif';
+    b.onclick = async () => { try { await navigator.clipboard.writeText(text); b.textContent = '✓ copied'; } catch (e) { const t = document.createElement('textarea'); t.value = text; document.body.appendChild(t); t.select(); try { document.execCommand('copy'); b.textContent = '✓ copied'; } catch (e2) { b.textContent = 'copy failed - select the ids above'; } t.remove(); } };
+    logEl.appendChild(b); logEl.scrollTop = logEl.scrollHeight; };
   window.__nsLog = () => logLines.join('\n');
   window.__nsUI = ui; window.__nsLogLine = log;
   const hb = setInterval(() => { if (S.running && Date.now() - S.last > 90000) { log('  ⏳ still waiting: ' + S.what + ' (' + Math.round((Date.now() - S.last) / 1000) + 's)'); S.last = Date.now() - 45000; } }, 15000);
@@ -631,14 +829,12 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     const up = () => { document.removeEventListener('mousemove', mv); document.removeEventListener('mouseup', up); };
     document.addEventListener('mousemove', mv); document.addEventListener('mouseup', up); e.preventDefault(); };
   try { R('#url').value = localStorage.getItem('nsb:sheet') || ''; } catch (e) {}
-  try { R('#deck').value = localStorage.getItem('nsb:deck') || ''; } catch (e) {}
-  R('#deck').addEventListener('input', () => { try { localStorage.setItem('nsb:deck', R('#deck').value.trim()); } catch (e) {} });
   // optional: the sheet data pasted by hand (labels + values, straight from the sheet) - used instead of the link
   const pasteEl = R('#paste');
   // The headers are built in: paste the VALUES only (one cell per line, straight from the sheet column) or labels + values.
-  const FIELDS = ['Session Name', 'Session Type', 'EN Metasession ID', 'AR Metasession ID', 'New En Sections', 'New Ar Sections', 'En Exam Section', 'Ar Exam Section', 'Old EN Metasession ID', 'Old AR Metasession ID', 'EN Old Sections ID', 'AR Old Sections ID', 'English x>y', 'Arabic x>y', 'Final CSV for En Question', 'Final CSV for Ar Question', 'Exam Duration'];
-  const SHEET_COLUMN = ['Session Name', 'Grade & Term', 'Session #', 'Session Type', 'EN Metasession ID', 'AR Metasession ID', 'New En Sections', 'New Ar Sections', 'En Exam Section', 'Ar Exam Section', 'Old EN Metasession ID', 'Old AR Metasession ID', 'Old Sessions #', 'EN Old Sections ID', 'AR Old Sections ID', 'English x>y', 'Arabic x>y', 'Final CSV for En Question', 'Final CSV for Ar Question'];
-  const HINTS = ['Revision on ...', 'Final Revision', '12-digit id', '12-digit id', 'section ids, one per line', 'section ids, one per line', '12-digit id', '12-digit id', 'old EN metasession ids, one per line', 'old AR metasession ids, one per line', 'old EN section ids, one per line', 'old AR section ids, one per line', '1(I{*})>1  (one mapping per line)', '1(I{*})>1  (one mapping per line)', 'question<TAB>role<TAB>section<TAB>after slide  (one per line, or empty)', 'same for Arabic (or empty)', '(optional) minutes'];
+  const FIELDS = ['Session Name', 'Session Type', 'EN Metasession ID', 'AR Metasession ID', 'New En Sections', 'New Ar Sections', 'En Exam Section', 'Ar Exam Section', 'Old EN Metasession ID', 'Old AR Metasession ID', 'EN Old Sections ID', 'AR Old Sections ID', 'English x>y', 'Arabic x>y', 'Final CSV for En Question', 'Final CSV for Ar Question', 'Exam Duration', 'Google Slides Link'];
+  const SHEET_COLUMN = ['Session Name', 'Grade & Term', 'Session #', 'Session Type', 'EN Metasession ID', 'AR Metasession ID', 'New En Sections', 'New Ar Sections', 'En Exam Section', 'Ar Exam Section', 'Old EN Metasession ID', 'Old AR Metasession ID', 'Old Sessions #', 'EN Old Sections ID', 'AR Old Sections ID', 'English x>y', 'Arabic x>y', 'Final CSV for En Question', 'Final CSV for Ar Question', 'Google Slides Link'];
+  const HINTS = ['Revision on ...', 'Regular Session / Regular Revision / Final Revision / Solving Questions on Regular|Final Revision', '12-digit id', '12-digit id', 'section ids, one per line', 'section ids, one per line', '12-digit id', '12-digit id', 'old EN metasession ids, one per line', 'old AR metasession ids, one per line', 'old EN section ids, one per line', 'old AR section ids, one per line', '1(I{*})>1  (one mapping per line)', '1(I{*})>1  (one mapping per line)', 'question<TAB>role<TAB>section<TAB>after slide  (one per line, or empty)', 'same for Arabic (or empty)', '(optional) minutes'];
   const pastedRows = () => {
     const t = pasteEl.value; if (!t.trim()) return null;
     const rows = parseTSV(t.replace(/^\s*\n/, ''));
@@ -676,9 +872,9 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     try { localStorage.setItem('nsb:sheet', url); } catch (e) {}
     return new Promise((resolve, reject) => {
       const cb = '__nsgv' + Date.now(); const s = document.createElement('script');
-      const done = () => { delete window[cb]; s.remove(); clearTimeout(t); };
+      const done = () => { delete W[cb]; s.remove(); clearTimeout(t); };
       const t = setTimeout(() => { done(); reject(new Error('sheet did not answer (is it shared / are you signed in to Google?)')); }, 20000);
-      window[cb] = d => { done(); if (d.status !== 'ok') return reject(new Error('sheet error: ' + JSON.stringify(d.errors || d.status))); resolve(rowsFromGviz(d)); };
+      W[cb] = d => { done(); if (d.status !== 'ok') return reject(new Error('sheet error: ' + JSON.stringify(d.errors || d.status))); resolve(rowsFromGviz(d)); };
       s.onerror = () => { done(); reject(new Error('could not load the sheet (blocked?)')); };
       s.src = 'https://docs.google.com/spreadsheets/d/' + m[1] + '/gviz/tq?gid=' + gid + '&headers=0&tqx=out:json;responseHandler:' + cb;
       document.head.appendChild(s);
@@ -694,7 +890,9 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     t.click(); await sleep(1200);
   }
   async function currentSessionIs(id) {
-    const q = byText('[role=tab]', 'Question Import'); if (!q || q.disabled) return false;
+    let q = null;
+    for (let i = 0; i < 40; i++) { q = byText('[role=tab]', 'Question Import'); if (q && !q.disabled && !/Opening\.\.\.|Working\.\.\./.test(document.body.innerText)) break; await sleep(1000); }
+    if (!q || q.disabled) return false;
     await openTab('Question Import');
     let ok = false;
     for (let i = 0; i < 20 && !ok; i++) { ok = new RegExp('·\\s*' + id).test(document.body.innerText); if (!ok) await sleep(1000); }
@@ -712,7 +910,7 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     }
     const inp = await waitFor(() => fresh() || $$('input').find(i => vis(i) && /Metasession/i.test((i.closest('div,label') || {}).innerText || '')), 8000, 'metasession input');
     setVal(inp, id); await sleep(400);
-    (await waitFor(() => byText('button', 'Open Session'), 5000, 'Open Session button')).click();
+    (await waitFor(() => $$('button').find(b => vis(b) && /^Open (\d+ Sessions?|Session)$/.test(txt(b)) && !b.disabled), 15000, 'Open Session button')).click();
     const t0 = Date.now();
     while (Date.now() - t0 < 25000) { const b = byText('button', 'Open This One Only'); if (b) { b.click(); break; } await sleep(400); }
     await waitFor(() => titleEl() && !/Opening\.\.\.|Working\.\.\./.test(document.body.innerText), 240000, 'session ' + id + ' to load');
@@ -1033,21 +1231,49 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     return rowsQ.length;
   }
 
-  // ---------- new slides from a Google Slides deck (needs the "Nagwa Session Builder - Bridge" userscript) ----------
-  const bridge = (op, data, ms) => new Promise((res, rej) => {
-    const id = 'b' + Date.now() + Math.random().toString(16).slice(2);
-    const off = () => window.removeEventListener('message', h);
-    const to = setTimeout(() => { off(); rej(new Error('the Bridge userscript did not answer (' + op + ') - is "Nagwa Session Builder - Bridge" installed and enabled?')); }, ms || 60000);
-    const h = e => { const m = e.data; if (e.source !== window || !m || m.src !== 'nsb-bridge' || m.id !== id) return; clearTimeout(to); off(); m.ok ? res(m.data) : rej(new Error(m.error || 'bridge error')); };
-    window.addEventListener('message', h); window.postMessage(Object.assign({ src: 'nsb-main', id, op }, data), '*');
+  // ---------- new slides from a Google Slides deck (everything is built in - no separate Bridge userscript) ----------
+  const bridge = (op, data, ms) => {
+    if (!NSB_BR) return Promise.reject(new Error('the built-in bridge is not ready on this page'));
+    return Promise.race([NSB_BR(op, Object.assign({}, data, { ms })), new Promise((_, rej) => setTimeout(() => rej(new Error('no answer (' + op + ')')), (ms || 60000) + 5000))]);
+  };
+  const pickPptx = () => new Promise((res, rej) => {
+    const d = document.createElement('div');
+    d.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#0008;display:flex;align-items:center;justify-content:center;font:14px sans-serif';
+    d.innerHTML = '<div style="background:#fff;color:#111;padding:20px 24px;border-radius:10px;max-width:380px;text-align:center"><p style="margin:0 0 12px">Could not read the deck automatically.<br>Download it from Google Slides as <b>.pptx</b> and choose the file:</p><input type="file" accept=".pptx" style="margin-bottom:12px"><br><button style="padding:6px 14px">Cancel</button></div>';
+    document.body.appendChild(d);
+    const f = d.querySelector('input'), done = () => d.remove();
+    f.onchange = async () => { if (!f.files[0]) return; try { const buf = await f.files[0].arrayBuffer(); done(); res(buf); } catch (e) { done(); rej(e); } };
+    d.querySelector('button').onclick = () => { done(); rej(new Error('cancelled - no deck file chosen')); };
   });
+  const DECK_FILES = n => n === 'ppt/presentation.xml' || n === 'ppt/_rels/presentation.xml.rels' || /^ppt\/slides\/slide\d+\.xml$/.test(n);
+  async function unzipDeck(buf) { const zip = await JSZip.loadAsync(buf), out = {}; for (const n of Object.keys(zip.files)) if (DECK_FILES(n)) out[n] = await zip.files[n].async('string'); return out; }
+  const extCall = (op, data, ms) => new Promise((res, rej) => {
+    const id = 'e' + Date.now() + Math.random().toString(16).slice(2), off = () => W.removeEventListener('message', h);
+    const to = setTimeout(() => { off(); rej(new Error('no answer')); }, ms);
+    const h = e => { const m = e.data; if (!m || m.src !== 'nsb-ext' || m.id !== id) return; clearTimeout(to); off(); m.ok ? res(m.data) : rej(new Error(m.error || 'extension error')); };
+    W.addEventListener('message', h); W.postMessage(Object.assign({ src: 'nsb-main-ext', id, op }, data), '*');
+  });
+  async function loadDeckFiles(id) {
+    // 1) the "Deck Reader" Chrome extension (most reliable)
+    let hasExt = false; try { await extCall('ext-ping', {}, 1500); hasExt = true; } catch (e) {}
+    if (hasExt) {
+      try { const r = await extCall('ext-pptx', { docId: id }, 60000); const bin = atob(r.b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return await unzipDeck(u.buffer); }
+      catch (e) { log('  ⚠ Deck Reader extension: ' + e.message); }
+    } else log('  (Deck Reader extension not installed - trying the built-in downloader)');
+    // 2) the built-in downloader (Google Slides tab / XHR)
+    try { return await bridge('pptx', { docId: id }, 50000); } catch (e) { log('  ⚠ ' + e.message); }
+    // 3) last resort: choose the .pptx file by hand
+    log('  → choose the deck as a .pptx file (Google Slides: File > Download > Microsoft PowerPoint)');
+    return await unzipDeck(await pickPptx());
+  }
   const deckIdOf = link => { const m = String(link || '').match(/\/d\/([\w-]{20,})/) || String(link || '').trim().match(/^([\w-]{25,})$/); return m && m[1]; };
-  const deckLink = opts => ((opts && opts.deck) || R('#deck').value || '').trim();
+  const deckLink = opts => ((opts && opts.deck) || '').trim();
   window.__nsDeckCache = window.__nsDeckCache || {};
   async function loadDeckPlan(link, lang) {
     const id = deckIdOf(link); if (!id) throw new Error('the Google Slides link is not valid (it should contain /presentation/d/<id>)');
     let c = window.__nsDeckCache[id];
-    if (!c || Date.now() - c.t > 3 * 60 * 1000) { log('reading the Google Slides deck...'); c = window.__nsDeckCache[id] = { t: Date.now(), deck: NS_DECK.deckFromFiles(await bridge('pptx', { docId: id }, 150000)) }; }
+    if (!c || Date.now() - c.t > 3 * 60 * 1000) { log('reading the Google Slides deck...'); const files = await loadDeckFiles(id);
+      c = window.__nsDeckCache[id] = { t: Date.now(), deck: NS_DECK.deckFromFiles(files) }; }
     const plan = NS_DECK.sectionsFor(c.deck, lang.toLowerCase());
     plan.warnings.forEach(w => log('  ⚠ deck: ' + w));
     if (plan.errors.length) { plan.errors.forEach(e => log('  ✗ deck: ' + e)); throw new Error('the Google Slides deck has ' + plan.errors.length + ' problem(s) - fix them first, nothing was touched'); }
@@ -1062,6 +1288,7 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
   const API = '/session-authoring-tool/api/';
   async function apiJson(path, body, ms) {
     const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), ms || 240000);
+    S.what = 'the server (' + path.split('?')[0] + ')'; S.last = Date.now();
     try {
       const r = await fetch(API + path, body === undefined ? { credentials: 'include', signal: ctl.signal } : { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'include', body: JSON.stringify(body), signal: ctl.signal });
       const t = await r.text(); let j = {}; try { j = JSON.parse(t); } catch (e) {}
@@ -1073,28 +1300,65 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
   async function reportDeck(plan, cfg) {
     try { const p = await bridge('ping', {}, 2500); log('bridge: ✓ installed (v' + p.bridge + ') · QMS tab: ' + (p.qmsReady ? '✓ ready' : p.qms ? '⚠ open but not loaded yet' : '✗ not found (open https://qms.nagwa.com/sections)')); }
     catch (e) { log('  ✗ ' + e.message); }
-    if (cfg.fromDeck) log('the sheet has no section ids: ' + plan.count + ' section(s) will be CREATED in QMS: ' + (plan.titles || []).map((t, i) => (i + 1) + '=' + t).join(' · ')); else log('the sheet has ' + cfg.sections.length + ' section id(s) - deck slides go into: ' + plan.sections.map(x => 'Section ' + x.idx + ' → ' + cfg.sections[x.idx - 1]).join(' · '));
+    // every slide of the deck for this language: its blocks and the layout the script would propose
+    try {
+      plan.sections.slice().sort((a, b) => a.idx - b.idx).forEach(sec => {
+        log('  Section ' + sec.idx + (sec.title ? ' "' + sec.title + '"' : '') + ': ' + sec.slides.length + ' slide(s)');
+        sec.slides.forEach(sl => {
+          const lay = NS_DECK.proposeLayout(sl.blocks), rows = lay.rows.map(r => '[' + r.cells.map(c => c == null ? '·' : (c + 1)).join(' | ') + ']').join(' ');
+          log('    slide ' + sl.n + ' - ' + sl.blocks.length + ' block(s), layout ' + (NS_DECK.singleColumn && lay.rows.every(r => r.cols === 1) ? 'single column' : rows));
+          sl.blocks.forEach((b, i) => log('       ' + (i + 1) + '. ' + NS_DECK.blockLabel(b)));
+        });
+      });
+    } catch (e) { log('  (could not list the slides: ' + e.message + ')'); }
   }
-  /** creates the missing new sections in QMS (through the open QMS tab) and swaps the NEW#k placeholders for the real ids */
-  async function createDeckSections(cfg, plan, lang) {
-    const titles = plan.titles, key = 'nsb:newsec:' + cfg.metasession;
+  const sectionTitle = async id => { const r = await bridge('qms', { job: { type: 'getSection', sectionId: id }, ms: 40000 }, 45000); return r && r.title ? String(r.title).trim() : null; };
+  const normT = t => String(t || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  /** checks (through the open QMS tab) that each id is really the section with the written name; returns the problems */
+  async function checkTitles(pairs) {
+    const bad = []; let unknown = 0;
+    for (const p of pairs) { let t = null; try { t = await sectionTitle(p.id); } catch (e) { bad.push('section ' + p.id + ' could not be read from QMS (' + e.message + ')'); continue; } if (t == null) { unknown++; continue; } if (normT(t) !== normT(p.name)) bad.push('section ' + p.id + ' is called "' + t + '" in QMS but the sheet says "' + p.name + '"'); }
+    if (unknown) log('  (QMS did not return the title of ' + unknown + ' section(s) - name check skipped for them)');
+    return bad;
+  }
+  const qmsReadyOrThrow = async () => { const p = await bridge('ping', {}, 2500); if (!p.qmsReady) throw new Error(p.qms ? 'the QMS tab is open but has not loaded yet - wait for its table, then run again' : 'open https://qms.nagwa.com/sections in another tab (signed in) and keep it open, then run again'); };
+  /** creates the sections that have a name but no id (grade / term / subject come from the session itself); an Arabic section is linked to the English one in the same position */
+  async function createNewSections(cfg, lang, rows) {
+    const titles = cfg.newTitles, key = 'nsb:newsec:' + cfg.metasession + ':' + lang, L = lang === 'AR' ? 'Ar' : 'En';
+    await qmsReadyOrThrow();
+    // ids that were typed together with a name must really be that section
+    if (cfg.pairs.length) { const bad = await checkTitles(cfg.pairs); if (bad.length) throw new Error('the section ids and names in the sheet do not match: ' + bad.join(' | ')); log('  ✓ ' + cfg.pairs.length + ' id/name pair(s) checked against QMS'); }
     let saved = lsGet(key, null); if (!saved || JSON.stringify(saved.titles) !== JSON.stringify(titles)) saved = { titles, ids: [] };
+    if (cfg.created.length) {
+      if (JSON.stringify(saved.ids) === JSON.stringify(cfg.created)) log('  ✓ "New ' + L + ' Section ids {created by script}" matches what this tool made earlier');
+      else if (!saved.ids.length && cfg.created.length === titles.length) {
+        const bad = await checkTitles(cfg.created.map((id, k) => ({ id, name: titles[k] }))); if (bad.length) throw new Error('"New ' + L + ' Section ids {created by script}" has ids this tool did not create for these names - ' + bad.join(' | ') + ' - clear that row');
+        saved.ids = cfg.created.slice(); lsSet(key, saved); log('  ✓ "New ' + L + ' Section ids {created by script}" checked against QMS and used');
+      } else throw new Error('"New ' + L + ' Section ids {created by script}" has ids this tool did not create for these names (the tool made ' + (saved.ids.length || 0) + ', the row has ' + cfg.created.length + ') - clear that row, or put the ids in "New ' + L + ' Sections" if the sections already exist');
+    }
     if (saved.ids.length < titles.length) {
-      const p = await bridge('ping', {}, 2500); if (!p.qmsReady) throw new Error(p.qms ? 'the QMS tab is open but has not loaded yet - wait for its table, then run again' : 'open https://qms.nagwa.com/sections in another tab (signed in) and keep it open, then run again');
-      const ref = await bridge('qms', { job: { type: 'getSection', sectionId: cfg.temp }, ms: 40000 }, 45000);
-      if (!ref.subjectId) throw new Error('could not read subject_id from the Exam section ' + cfg.temp + ' in QMS (answer: ' + JSON.stringify(ref).slice(0, 120) + ')');
-      let term = ref.termCode; if (!term) { const s0 = await getSessionJson(cfg.metasession); term = 't' + s0.meta.term; }
-      const en = lsGet('nsb:enIds', null);
-      for (let k = saved.ids.length; k < titles.length; k++) {
-        const orig = lang === 'AR' && en && en.ids.length === titles.length ? en.ids[k] : null;
-        log('  creating section ' + (k + 1) + '/' + titles.length + ' in QMS: "' + titles[k] + '"');
-        const r = await bridge('qms', { job: { type: 'createSection', payload: { subjectId: ref.subjectId, termCode: term, title: titles[k], lang: lang, isOriginal: !orig, originalId: orig } }, ms: 60000 }, 65000);
-        saved.ids.push(r.sectionId); lsSet(key, saved); log('  ✓ ' + titles[k] + ' → ' + r.sectionId);
+      const s0 = await getSessionJson(cfg.metasession); let subjectId = s0.meta.adminSubjectId, term = s0.meta.term ? 't' + s0.meta.term : null;
+      if ((!subjectId || !term) && cfg.temp) { const ref = await bridge('qms', { job: { type: 'getSection', sectionId: cfg.temp }, ms: 40000 }, 45000); subjectId = subjectId || ref.subjectId; term = term || ref.termCode; }
+      if (!subjectId || !term) throw new Error('could not find the subject / term of the session (subject ' + subjectId + ', term ' + term + ')');
+      let enIds = null;
+      if (lang === 'AR') { // the English section in the same position is the original
+        const enCfg = buildConfig(rows, 'EN'), enSaved = lsGet('nsb:newsec:' + enCfg.metasession + ':EN', null);
+        const enNew = enCfg.newIdx.map(k => enCfg.created.length === enCfg.newIdx.length ? enCfg.created[enCfg.newIdx.indexOf(k)] : (enSaved && enSaved.ids[enCfg.newIdx.indexOf(k)]));
+        enIds = enCfg.sections.map((x, k) => /^NEW#/.test(x) ? enNew[enCfg.newIdx.indexOf(k)] : x);
+        if (cfg.newIdx.some(k => !enIds[k])) throw new Error('the English section(s) in the same position do not exist yet - run EN first (or Both)');
+      }
+      for (let n = saved.ids.length; n < titles.length; n++) {
+        const k = cfg.newIdx[n], orig = enIds ? enIds[k] : null;
+        log('  creating section ' + (k + 1) + ' in QMS: "' + titles[n] + '"' + (orig ? ' (translation of ' + orig + ')' : ''));
+        const r = await bridge('qms', { job: { type: 'createSection', payload: { subjectId, termCode: term, title: titles[n], lang, isOriginal: !orig, originalId: orig } }, ms: 60000 }, 65000);
+        saved.ids.push(r.sectionId); lsSet(key, saved); log('  ✓ ' + titles[n] + ' → ' + r.sectionId);
       }
     } else log('  ✓ the sections created in an earlier run are used: ' + saved.ids.join(', '));
-    if (lang === 'EN') lsSet('nsb:enIds', { ids: saved.ids });
-    cfg.sections = cfg.sections.map(s => { const m = /^NEW#(\d+)$/.exec(s); return m ? saved.ids[+m[1] - 1] : s; });
-    cfg.recap.forEach(r => { const m = /^NEW#(\d+)$/.exec(r.section); if (m) r.section = saved.ids[+m[1] - 1]; });
+    cfg.sections = cfg.sections.map(x => { const m = /^NEW#(\d+)$/.exec(x); return m ? saved.ids[cfg.newIdx.indexOf(+m[1] - 1)] : x; });
+    cfg.recap.forEach(r => { const m = /^NEW#(\d+)$/.exec(r.section); if (m) r.section = saved.ids[cfg.newIdx.indexOf(+m[1] - 1)]; });
+    if (!cfg.created.length || JSON.stringify(saved.ids) !== JSON.stringify(cfg.created)) { // the tool cannot write to the sheet: print the ids to paste
+      const txt = saved.ids.join('\n'); log('  ⚠ paste these ids into the sheet, row "New ' + L + ' Section ids {created by script}" (one per line), so the next run knows them:'); log(txt); logCopy('Copy ' + L + ' section ids', txt);
+    }
   }
   /** the Layout step: all new slides on one screen, each as a grid (rows of 1-4 columns, one element per cell). Resolves { jobKey -> layout } */
   async function layoutStep(jobs, lang, deckId) {
@@ -1180,9 +1444,10 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     // tables and images (as Image Placeholder widgets: the link goes into "Image link") are built by request
     const one = async j => {
       const blocks = j.sl.blocks;
-      for (let attempt = 1; attempt <= 2; attempt++) {
+      for (let attempt = 1; attempt <= 3; attempt++) {
         if (S.aborted) throw new Error('STOPPED');
         try {
+          log('  … building deck slide ' + j.sl.n + ' (' + j.title + ')' + (attempt > 1 ? ' - attempt ' + attempt : ''));
           const c = await apiJson('new-session/slide-widget/compile', mk(j, blocks, null, false));
           if (!c.j.ok) throw new Error('compile ' + c.st + ' ' + (c.j.error || c.t.slice(0, 120)));
           const sv = await apiJson('new-session/slide-widget/save', mk(j, blocks, c.j.slideId, true));
@@ -1193,39 +1458,57 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
           const cur = await getSessionJson(cfg.metasession).catch(() => null);
           if (done[j.key] && cur && (cur.items || []).some(i => i.slideId === done[j.key])) return;
           if (S.aborted || e.message === 'STOPPED') throw new Error('STOPPED');
-          log('  ⚠ deck slide ' + j.sl.n + ': ' + (e.name === 'AbortError' ? 'timed out' : e.message) + (attempt < 2 ? ' - trying once more' : ''));
-          if (attempt === 2) throw new Error('could not create deck slide ' + j.sl.n + ' ("' + j.title + '") - run again to continue, the finished ones are kept');
-          await sleep(8000);
+          log('  ⚠ deck slide ' + j.sl.n + ': ' + (e.name === 'AbortError' ? 'timed out' : e.message) + (attempt < 3 ? ' - trying again in 20 s' : ''));
+          if (attempt === 3) throw new Error('could not create deck slide ' + j.sl.n + ' ("' + j.title + '") - run again to continue, the finished ones are kept');
+          await sleep(20000);
         }
       }
     };
-    // two at a time: the server is slow and gets pressured easily
+    // one at a time: the server answers 502 (gateway timeout) when it gets two at once
     const q = [...todo]; const worker = async () => { while (q.length) { const j = q.shift(); try { await one(j); } catch (e) { q.length = 0; throw e; } } };
-    await Promise.all([worker(), worker()]);
+    await worker();
     return n;
   }
 
   // ---------- main ----------
   const saveResume = o => { try { localStorage.setItem('nsb:resume', JSON.stringify(Object.assign({ t: Date.now() }, o))); } catch (e) {} };
   async function runLang(rows, lang, opts = {}) {
+    if (!opts.deck) { try { opts.deck = buildConfig(rows, lang).deck || ''; } catch (e) {} }
     const wantDeck = (opts.steps || STEPS.map(x => x[0])).includes('newslides') && !!deckLink(opts);
-    const deckPlan = wantDeck ? await loadDeckPlan(deckLink(opts), lang) : null;
+    if ((opts.steps || STEPS.map(x => x[0])).includes('newslides') && !wantDeck) log('new slides: no "Google Slides Link" row in the sheet - no new slides');
+    // the deck downloads in the background while the session is opened first (the only thing read from the sheet up front is the session id)
+    const deckP = wantDeck ? loadDeckPlan(deckLink(opts), lang) : null; if (deckP) deckP.catch(() => {});
+    let sessionReady = false;
+    if (!opts.dry) {
+      const id0 = (() => { try { return buildConfig(rows, lang).metasession; } catch (e) { return null; } })();
+      if (id0 && /^\d{12}$/.test(id0)) {
+        try {
+          ui.stage('session'); log('session ' + id0 + ' (' + lang + ')');
+          if (await currentSessionIs(id0)) log('✓ session is already open'); else { log('session is not open - opening it...'); await openSession(id0); log('  ✓ session opened'); }
+          sessionReady = true;
+        } catch (e) { if (e.message === 'STOPPED') throw e; log('  ⚠ could not open it up front (' + e.message + ') - the normal check follows'); }
+      }
+    }
+    const deckPlan = deckP ? await deckP : null;
     const cfg = buildConfig(rows, lang, deckPlan ? { placeholders: deckPlan.count } : null);
-    if (deckPlan && cfg.fromDeck) { // no section ids in the sheet: the sections are created - names from the deck {section} titles, or from the sheet
-      deckPlan.titles = []; for (let k = 1; k <= deckPlan.count; k++) { const sec = deckPlan.sections.find(x => x.idx === k), t = (sec && sec.title) || cfg.secNames[k - 1]; if (!t) cfg.errors.push('section ' + k + ' does not exist yet and has no name - write its name in the sheet (row "New ' + (lang === 'AR' ? 'Ar' : 'En') + ' Section Names", one name per cell)'); deckPlan.titles.push(t); }
+    if (cfg.fromDeck) { // sections without an id are created in QMS: name from the sheet ("New .. Section Names", same position) or, if missing, the deck {section} title
+      cfg.newTitles = cfg.newIdx.map(k => { const sec = deckPlan && deckPlan.sections.find(x => x.idx === k + 1), t = cfg.secNames[k] || (sec && sec.title) || ''; if (!t) cfg.errors.push('section ' + (k + 1) + ' has no id and no name - write its id in "New ' + (lang === 'AR' ? 'Ar' : 'En') + ' Sections" or its name in "New ' + (lang === 'AR' ? 'Ar' : 'En') + ' Section Names"'); return t; });
     }
     if (deckPlan && !cfg.fromDeck && cfg.sections.length < deckPlan.count) cfg.errors.push('the deck uses section ' + deckPlan.count + ' but the sheet lists only ' + cfg.sections.length + ' new section id(s)');
     log('=== ' + lang + ' · metasession ' + cfg.metasession + (opts.dry ? ' · DRY RUN (nothing is changed)' : '') + (opts.resume ? ' · continuing after refresh' : '') + ' ===');
     cfg.warnings.forEach(w => log('  ⚠ ' + w));
     if (cfg.errors.length) { cfg.errors.forEach(e => log('  ✗ ' + e)); throw new Error('the sheet has ' + cfg.errors.length + ' problem(s) - fix them first, nothing was touched'); }
     log('plan: ' + cfg.recap.map(m => m.old + ' ' + fmtSpec(m) + ' > section ' + m.section).join(' | '));
+    log('sections: ' + cfg.sections.map((x, k) => (k + 1) + (/^NEW#/.test(x) ? '=NEW "' + ((cfg.newTitles || [])[cfg.newIdx.indexOf(k)] || '?') + '" (will be created in QMS)' : '=' + x)).join(' · '));
+    if (cfg.created.length) log('  "New ' + (lang === 'AR' ? 'Ar' : 'En') + ' Section ids {created by script}" row: ' + cfg.created.join(', '));
+    if (opts.dry && cfg.pairs.length) { try { await qmsReadyOrThrow(); const bad = await checkTitles(cfg.pairs); bad.length ? bad.forEach(b => log('  ✗ ' + b)) : log('  ✓ ' + cfg.pairs.length + ' id/name pair(s) match QMS'); } catch (e) { log('  (id/name check skipped in the dry run: ' + e.message + ')'); } }
     const q = cfg.questions;
     log('questions: ' + (!q.rows.length && !q.problems.length ? 'no CSV - this step will be skipped' : q.problems.length ? q.problems.length + ' problem(s) in the CSV - this step will be skipped' : q.rows.length + ' row(s)'));
     q.problems.forEach(p => log('  ⚠ ' + p));
 
     // 1) session
     ui.stage('session');
-    const open = await currentSessionIs(cfg.metasession);
+    const open = sessionReady || await currentSessionIs(cfg.metasession);
     if (!open) {
       if (opts.dry) { log('  (the session is not open - dry run checks the sheet only)'); return; }
       log('session is not open - opening it...'); await openSession(cfg.metasession); log('  ✓ session opened');
@@ -1245,10 +1528,10 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     const want = new Set(opts.steps || STEPS.map(x => x[0])), has = k => want.has(k);
     log('steps: ' + (STEPS.filter(x => has(x[0])).map(x => x[1]).join(' → ') || 'none') + (want.size < STEPS.length ? '   (the steps left out are assumed to be done already)' : ''));
 
-    if (deckPlan && has('newslides') && cfg.fromDeck) { ui.stage('sections'); log('new sections from the deck'); await createDeckSections(cfg, deckPlan, lang); }
+    if (cfg.fromDeck) { ui.stage('sections'); log('new sections: ' + cfg.newTitles.map((t, i) => (cfg.newIdx[i] + 1) + '="' + t + '"').join(' · ')); await createNewSections(cfg, lang, rows); }
 
     // 2) sections + types
-    const typeMap = {}; cfg.sections.forEach(i => typeMap[i] = 'revision'); typeMap[cfg.temp] = 'revision'; cfg.oldSections.forEach(i => typeMap[i] = 'temp');
+    const typeMap = {}; if (cfg.kind === 'regular') cfg.sections.forEach(i => typeMap[i] = 'regular'); else { cfg.sections.forEach(i => typeMap[i] = 'revision'); if (cfg.temp) typeMap[cfg.temp] = 'revision'; } cfg.oldSections.forEach(i => typeMap[i] = 'temp');
     let added = 0, present = 0;
     if (has('sections')) {
     ui.stage('sections');
@@ -1266,8 +1549,8 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
       log('sections: not selected - skipped');
       const need = new Set();
       if (has('slides')) cfg.sections.forEach(i => need.add(i));
-      if (has('refresh') || has('arrange') || has('compile')) [...cfg.sections, cfg.temp].forEach(i => need.add(i));
-      if (has('exam')) need.add(cfg.temp);
+      if (has('refresh') || has('arrange') || has('compile')) [...cfg.sections, cfg.temp].filter(Boolean).forEach(i => need.add(i));
+      if (has('exam') && cfg.temp) need.add(cfg.temp);
       if (has('import')) q.rows.forEach(r => need.add(r.section));
       const miss = [...need].filter(id => !cardSelect(id));
       if (miss.length) throw new Error('these sections are not in the session: ' + miss.join(', ') + ' - tick the "Sections" step too');
@@ -1276,7 +1559,7 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     // 3) slides: every old session is opened and checked right before anything is moved from it
     await openTab('Build Session'); await sleep(600);
     const base = itemsCount(); let addedTotal = 0;
-    if (!has('slides')) log('slides: not selected - skipped'); else {
+    if (!has('slides')) log('slides: not selected - skipped'); else if (!cfg.recap.length) log('slides: no old sessions in the sheet - nothing to move, skipped'); else {
     ui.stage('slides'); ui.progress(0, cfg.recap.length, 'Old sessions');
     if (base) log('slides (the session already has ' + base + ' item(s); slides that are already in it are skipped)'); else log('slides');
     const tryOne = async (m, pos) => {
@@ -1317,15 +1600,16 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
 
     // 4) questions
     if (['refresh', 'exam', 'import', 'arrange'].some(has)) { ui.stage('questions'); ui.progress(0, 0); }
-    const ck = ckGet(cfg.metasession); const nonTemp = [...cfg.sections, cfg.temp];
+    const ck = ckGet(cfg.metasession); const nonTemp = [...cfg.sections, cfg.temp].filter(Boolean);
     let qAdded = 0;
     const qOk = q.rows.length && !q.problems.length;
     if (has('refresh') && !qOk) log('refresh: skipped (no valid question CSV)');
     if (qOk && has('refresh')) { log('refresh sections (the Temp ones are left alone)'); const n = await refreshSections(nonTemp); log('  ✓ ' + n + ' section(s) refreshed'); }
-    if (has('exam')) {
+    if (has('exam') && cfg.kind === 'regular') log('exam: a Regular Session has no exam section - skipped');
+    else if (has('exam')) {
     log('exam');
-    if (ck.exam === title + '|' + cfg.temp && !addedTotal) log('  ✓ exam already done in an earlier run - skipped');
-    else { await createExam(cfg.temp, title, cfg.examDuration); ck.exam = title + '|' + cfg.temp; ckSet(cfg.metasession, ck); }
+    if (ck.exam && ck.exam.endsWith('|' + cfg.temp) && !addedTotal) log('  ✓ exam already done in an earlier run - skipped');
+    else { let et = title; if (cfg.kind === 'solving') { const sj = await getSessionJson(cfg.metasession).catch(() => null); const o = sj && (sj.sections || []).find(x => String(x.sectionId) === String(cfg.temp)); et = (o && o.title) || await sectionTitle(cfg.temp).catch(() => null) || title; log('  exam title = the exam section name: "' + et + '"'); } await createExam(cfg.temp, et, cfg.examDuration); ck.exam = et + '|' + cfg.temp; ckSet(cfg.metasession, ck); }
     }
     if (qOk && has('import')) {
       const outside = q.rows.filter(r => !typeMap[r.section]); if (outside.length) log('  ⚠ ' + outside.length + ' CSV row(s) use a section that is not in this session - the dialog will report it');
@@ -1349,13 +1633,20 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
     log('Done ' + lang);
   }
 
+  const orient = raw => {
+    let rn = 0; try { rn = +(R('#rowno').value || 0); localStorage.setItem('nsb:rowno', String(rn || '')); } catch (e) {}
+    const h = horizontalToVertical(raw, rn); if (!h) return raw;
+    if (h.error) throw new Error(h.error);
+    log('sideways sheet: session in row ' + h.rowNo + (h.name ? ' - "' + h.name + '"' : '')); return h.rows;
+  };
+  try { const v = localStorage.getItem('nsb:rowno'); if (v) R('#rowno').value = v; } catch (e) {}
   async function getRows(src) {
     if (Array.isArray(src)) return src;
-    if (typeof src === 'string' && src.includes('\t')) return parseTSV(src);
-    if (window.__nsRows) return window.__nsRows;
-    if (MODE === 'paste') { const pr = pastedRows(); if (!pr) throw new Error('the paste box is empty - paste the sheet data first'); log('using the pasted data (' + pr.length + ' rows)'); return pr; }
+    if (typeof src === 'string' && src.includes('\t')) return orient(parseTSV(src));
+    if (window.__nsRows) return orient(window.__nsRows);
+    if (MODE === 'paste') { const pr = pastedRows(); if (!pr) throw new Error('the paste box is empty - paste the sheet data first'); log('using the pasted data (' + pr.length + ' rows)'); return orient(pr); }
     const url = R('#url').value.trim(); if (!url) throw new Error('put the Google Sheet link first (or paste data)');
-    window.__nsRows = await loadSheet(url); log('sheet loaded: ' + window.__nsRows.length + ' rows'); return window.__nsRows;
+    window.__nsRows = await loadSheet(url); log('sheet loaded: ' + window.__nsRows.length + ' rows'); return orient(window.__nsRows);
   }
   window.__nsRun = async (src, lang, opts) => {
     opts = opts || {}; S.aborted = false; S.running = true;
@@ -1372,9 +1663,28 @@ button.b:disabled{opacity:.4;cursor:not-allowed}
   R('#en').onclick = () => go('EN'); R('#ar').onclick = () => go('AR'); R('#both').onclick = () => go('BOTH');
   R('#stop').onclick = () => { S.aborted = true; ui.status('stopped', 'Stopping…'); };
   log('ready (v' + NSB_VERSION + '). Choose Sheet link or Paste data, then Dry run / EN / AR.');
+  // update check: reads the version line of the published script (cache-busted) and tells you when a newer one is out
+  (async () => {
+    try {
+      const URL_ = 'https://raw.githubusercontent.com/moazwahdan/nagwa-session-builder/main/nagwa-session-builder.user.js';
+      const t = await new Promise((res, rej) => GM_xmlhttpRequest({ method: 'GET', url: URL_ + '?t=' + Date.now(), timeout: 8000, onload: r => res(r.responseText || ''), onerror: rej, ontimeout: rej }));
+      const m = /@version\s+([\d.]+)/.exec(t.slice(0, 2000)); if (!m) return;
+      const cmp = (x, y) => { const a = x.split('.').map(Number), b = y.split('.').map(Number); for (let i = 0; i < 4; i++) { if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) - (b[i] || 0); } return 0; };
+      if (cmp(m[1], NSB_VERSION) > 0) {
+        log('⬆ a newer version (' + m[1] + ') is published - you have ' + NSB_VERSION + '. Click the button, press Install/Update in the tab that opens, then reload this page.');
+        const b = document.createElement('button'); b.textContent = 'Update to ' + m[1]; b.style.cssText = 'margin:4px 0;padding:4px 10px;border-radius:8px;border:0;background:#16a34a;color:#fff;cursor:pointer;font:12px sans-serif';
+        b.onclick = () => { try { GM_openInTab(URL_, { active: true }); } catch (e) { window.open(URL_, '_blank'); } };
+        logEl.appendChild(b); logEl.scrollTop = logEl.scrollHeight;
+      }
+    } catch (e) {}
+  })();
   // continue automatically after the site refresh that follows the sections step (Tampermonkey re-loads this script)
   try {
     const r = JSON.parse(localStorage.getItem('nsb:resume') || 'null'); localStorage.removeItem('nsb:resume');
     if (r && Date.now() - r.t < 10 * 60 * 1000) { log('↻ the site was refreshed - continuing the run'); setTimeout(() => window.__nsRun(r.rows, r.langs, { resume: true, steps: r.steps, deck: r.deck }), 2500); }
   } catch (e) {}
 })();
+
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', startMain); else startMain();
+}
